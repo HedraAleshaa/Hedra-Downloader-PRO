@@ -1,7 +1,7 @@
 import customtkinter as ctk
-import yt_dlp
 import threading
 import os
+import shutil
 import subprocess
 import sys
 import platform
@@ -16,6 +16,32 @@ from tkinter import messagebox
 import webbrowser
 import uuid
 import concurrent.futures
+
+from config import (
+    APP_VERSION, APP_AUTHOR, FFMPEG_DIR, BASE_DIR, VID_DIR, AUD_DIR,
+    DATA_DIR, HISTORY_FILE, ARCHIVE_FILE, SETTINGS_FILE, QUEUE_FILE,
+    THUMBS_DIR, ICONS_DIR, YTDLP_BIN_DIR, YTDLP_BIN_NAME, YTDLP_BIN_PATH,
+    YTDLP_RELEASE_URL, QUALITY_HEIGHT_MAP, VIDEO_QUALITY_MAP,
+    AUDIO_BITRATE_MAP, AUDIO_QUALITY_MAP, SUBTITLE_LANG_MAP, SUBTITLE_MODES,
+    COOKIE_BROWSERS, SUPPORTED_SITES, TAB_NAMES, PALETTES,
+    build_video_format_selector, format_duration, format_seconds_to_time,
+    format_size, parse_timestamp, parse_rate_limit,
+)
+from storage import (
+    load_history, save_history_entry, load_settings,
+    open_folder, open_file_direct, show_in_explorer,
+    get_media_duration_seconds, find_downloaded_file,
+)
+from engine import (
+    ensure_ytdlp_binary, download_ytdlp_release,
+    _ACTIVE_YTDLP_PROCS, _ACTIVE_PROCS_LOCK,
+    _terminate_proc_tree, kill_active_job_children,
+    build_ytdlp_cmd, run_ytdlp_json,
+    is_within_resolution, extract_size_from_info,
+    normalize_media_url, detect_url_type, extract_better_metadata,
+)
+
+threading.Thread(target=ensure_ytdlp_binary, daemon=True).start()
 
 # Optional PIL for thumbnail preview
 try:
@@ -72,226 +98,8 @@ def _clean_thumb_cache():
 threading.Thread(target=_clean_thumb_cache, daemon=True).start()
 
 # ==========================================
-#  SYSTEM SETUP & BUNDLING
+#  COLOR PALETTES (loaded from config.py)
 # ==========================================
-def get_ffmpeg_path():
-    bin_name = "ffmpeg.exe" if platform.system() == "Windows" else "ffmpeg"
-    if hasattr(sys, '_MEIPASS') and os.path.isfile(os.path.join(sys._MEIPASS, bin_name)):
-        return sys._MEIPASS
-
-    candidates = []
-    if getattr(sys, 'frozen', False):
-        exe_d = os.path.dirname(os.path.abspath(sys.executable))
-        candidates.extend([exe_d, os.path.dirname(exe_d)])
-    if '__file__' in globals():
-        file_d = os.path.dirname(os.path.abspath(__file__))
-        candidates.extend([file_d, os.path.dirname(file_d)])
-    candidates.append(os.getcwd())
-    
-    if platform.system() == "Windows":
-        candidates.extend([
-            r"C:\ffmpeg\bin",
-            r"C:\ffmpeg",
-            r"C:\Program Files\ffmpeg\bin",
-            r"C:\Program Files\ffmpeg",
-        ])
-    else:
-        candidates.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"])
-
-    for d in candidates:
-        if d and os.path.isdir(d):
-            if os.path.isfile(os.path.join(d, bin_name)):
-                return os.path.abspath(d)
-                
-    import shutil
-    which_p = shutil.which("ffmpeg")
-    if which_p:
-        return os.path.dirname(os.path.abspath(which_p))
-
-    return candidates[0] if candidates else os.getcwd()
-
-def format_duration(seconds):
-    if seconds is None:
-        return "00:00"
-    try:
-        s = int(round(float(seconds)))
-    except (ValueError, TypeError):
-        return "00:00"
-    if s < 0:
-        s = 0
-    h = s // 3600
-    m = (s % 3600) // 60
-    sec = s % 60
-    if h > 0:
-        return f"{h:02d}:{m:02d}:{sec:02d}"
-    return f"{m:02d}:{sec:02d}"
-
-if platform.system() != "Windows":
-    for _extra in ["/opt/homebrew/bin", "/usr/local/bin"]:
-        if _extra not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = _extra + ":" + os.environ.get("PATH", "")
-
-APP_VERSION  = "2.2"
-APP_AUTHOR   = "Hedra Aleshaa"
-FFMPEG_DIR   = get_ffmpeg_path()
-if FFMPEG_DIR and os.path.isdir(FFMPEG_DIR):
-    if FFMPEG_DIR not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = FFMPEG_DIR + os.pathsep + os.environ.get("PATH", "")
-BASE_DIR     = os.path.join(os.path.expanduser("~"), "Downloads", "YT Downloader")
-VID_DIR      = os.path.join(BASE_DIR, "Video")
-AUD_DIR      = os.path.join(BASE_DIR, "Audio")
-DATA_DIR     = os.path.join(os.path.expanduser("~"), ".hedra_downloader")
-HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
-ARCHIVE_FILE = os.path.join(DATA_DIR, "downloaded_archive.txt")
-SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
-QUEUE_FILE = os.path.join(DATA_DIR, "queue.json")
-THUMBS_DIR   = os.path.join(DATA_DIR, "thumbs")
-ICONS_DIR    = os.path.join(DATA_DIR, "site_icons")
-os.makedirs(VID_DIR, exist_ok=True)
-os.makedirs(AUD_DIR, exist_ok=True)
-os.makedirs(DATA_DIR, exist_ok=True)
-os.makedirs(THUMBS_DIR, exist_ok=True)
-os.makedirs(ICONS_DIR, exist_ok=True)
-
-try:
-    old_hist = os.path.join(BASE_DIR, "history.json")
-    if os.path.exists(old_hist) and not os.path.exists(HISTORY_FILE):
-        import shutil; shutil.move(old_hist, HISTORY_FILE)
-    old_arch = os.path.join(BASE_DIR, "downloaded_archive.txt")
-    if os.path.exists(old_arch) and not os.path.exists(ARCHIVE_FILE):
-        import shutil; shutil.move(old_arch, ARCHIVE_FILE)
-except Exception:
-    pass
-
-QUALITY_HEIGHT_MAP = {
-    "Max 8K (4320p)": 4320,
-    "Max 4K (2160p)": 2160,
-    "Max 1440p":      1440,
-    "Max 1080p":      1080,
-    "Max 720p":       720,
-    "Max 480p":       480,
-    "Max 360p":       360,
-}
-
-def build_video_format_selector(q_name):
-    target_res = QUALITY_HEIGHT_MAP.get(q_name)
-    if not target_res or q_name == "Best Available":
-        return "bestvideo+bestaudio/best"
-    long_res = int(target_res * 16 / 9) + 80
-    return (
-        f"bestvideo[height<={target_res}][width<={long_res}]+bestaudio/"
-        f"bestvideo[width<={target_res}][height<={long_res}]+bestaudio/"
-        f"best[height<={target_res}][width<={long_res}]/"
-        f"best[width<={target_res}][height<={long_res}]/"
-        f"bestvideo[height<={target_res}]+bestaudio/"
-        f"bestvideo[width<={target_res}]+bestaudio/"
-        f"best[height<={target_res}]/best[width<={target_res}]/"
-        f"sd/best"
-    )
-
-VIDEO_QUALITY_MAP = {
-    "Best Available": "bestvideo+bestaudio/best",
-    "Max 8K (4320p)": build_video_format_selector("Max 8K (4320p)"),
-    "Max 4K (2160p)": build_video_format_selector("Max 4K (2160p)"),
-    "Max 1440p":      build_video_format_selector("Max 1440p"),
-    "Max 1080p":      build_video_format_selector("Max 1080p"),
-    "Max 720p":       build_video_format_selector("Max 720p"),
-    "Max 480p":       build_video_format_selector("Max 480p"),
-    "Max 360p":       build_video_format_selector("Max 360p"),
-}
-AUDIO_BITRATE_MAP = {
-    "Best — Highest bitrate": 256,
-    "High — ~192 kbps":       192,
-    "Medium — ~128 kbps":     128,
-    "Low — Smallest file":     64,
-}
-AUDIO_QUALITY_MAP = {
-    "Best — Highest bitrate": "0",
-    "High — ~192 kbps":       "2",
-    "Medium — ~128 kbps":     "5",
-    "Low — Smallest file":    "9",
-}
-SUBTITLE_LANG_MAP = {
-    "English":                ["en", "en-US", "en-GB"],
-    "Arabic (العربية)":       ["ar"],
-    "Spanish (Español)":      ["es"],
-    "French (Français)":      ["fr"],
-    "German (Deutsch)":       ["de"],
-    "Japanese (日本語)":       ["ja"],
-    "Chinese (中文)":         ["zh", "zh-Hans", "zh-Hant"],
-    "Portuguese (Português)": ["pt", "pt-BR"],
-    "Russian (Русский)":      ["ru"],
-    "Korean (한국어)":         ["ko"],
-    "Italian (Italiano)":     ["it"],
-    "Turkish (Türkçe)":       ["tr"],
-    "Hindi (हिन्दी)":          ["hi"],
-    "All Available Languages": ["all"],
-}
-SUBTITLE_MODES = [
-    "Embed in Video",
-    "Separate .srt file",
-    "Separate .vtt file",
-    "Embed + .srt file"
-]
-COOKIE_BROWSERS = ["None", "chrome", "firefox", "edge", "brave", "safari"]
-
-SUPPORTED_SITES = [
-    ("YouTube",     "youtube.com",    "#FF0000"),
-    ("Facebook",    "facebook.com",   "#1877F2"),
-    ("Twitter / X", "x.com",          "#000000"),
-    ("Instagram",   "instagram.com",  "#E1306C"),
-    ("TikTok",      "tiktok.com",     "#010101"),
-    ("Twitch",      "twitch.tv",      "#9146FF"),
-    ("Reddit",      "reddit.com",     "#FF4500"),
-    ("Vimeo",       "vimeo.com",      "#1AB7EA"),
-    ("SoundCloud",  "soundcloud.com", "#FF5500"),
-    ("Dailymotion", "dailymotion.com","#0066DC"),
-]
-
-TAB_NAMES = [
-    "Single Video", "Single Audio",
-    "Batch Video",  "Batch Audio",
-    "Playlist Video", "Playlist Audio",
-    "Queue", "History", "Settings",
-]
-
-# ==========================================
-#  COLOR PALETTES
-# ==========================================
-PALETTES = {
-    "Default": {
-        "appearance": "dark",
-        "COL_CHECK":   "#1E293B",
-        "COL_CHECKH":  "#0F172A",
-        "COL_DL":      "#2563EB",
-        "COL_DLH":     "#1D4ED8",
-        "COL_DARK":    "#0B0F19",
-        "COL_PANEL":   "#151B2B",
-        "COL_TEXT":    "#E2E8F0",
-        "COL_MUTED":   "#94A3B8",
-        "COL_ACCENT":  "#38BDF8",
-        "COL_SUCCESS": "#34D399",
-        "COL_WARN":    "#FBBF24",
-        "COL_ERR":     "#F87171",
-        "COL_FOOTER":  "#020617",
-    },
-    "Pure Dark": {
-        "appearance": "dark",
-        "COL_CHECK":   "#18181B",
-        "COL_CHECKH":  "#09090B",
-        "COL_DL":      "#7C3AED",
-        "COL_DLH":     "#6D28D9",
-        "COL_DARK":    "#000000",
-        "COL_PANEL":   "#0D0D0D",
-        "COL_TEXT":    "#FFFFFF",
-        "COL_MUTED":   "#9CA3AF",
-        "COL_ACCENT":  "#A78BFA",
-        "COL_SUCCESS": "#34D399",
-        "COL_WARN":    "#FBBF24",
-        "COL_ERR":     "#F87171",
-        "COL_FOOTER":  "#000000",
-    },
-}
 _ACTIVE_PALETTE = "Default"
 
 def _load_palette_tokens(name):
@@ -314,7 +122,8 @@ def _load_palette_tokens(name):
     COL_WARN    = p["COL_WARN"]
     COL_ERR     = p["COL_ERR"]
     COL_FOOTER  = p["COL_FOOTER"]
-    ctk.set_appearance_mode(p["appearance"])
+    if ctk.get_appearance_mode().lower() != p["appearance"].lower():
+        ctk.set_appearance_mode(p["appearance"])
 
 # Apply default palette tokens at startup (overridden below if saved)
 _load_palette_tokens("Default")
@@ -344,6 +153,7 @@ BTN_SUB     = ("Segoe UI", 13)
 MONO_FONT   = ("Consolas", 12)
 
 app = ctk.CTk()
+app.configure(fg_color=COL_DARK)
 app.geometry("950x700")
 app.minsize(800, 600)
 app.title(f"Hedra Downloader PRO {APP_VERSION}")
@@ -397,7 +207,23 @@ def recolor_ui_live(name):
     """Recolor every widget in-memory across the entire application instantly."""
     _load_palette_tokens(name)
 
-    # 1. Update Core Navigation & Footers
+    # 1. Update Root, Navigation & Footers
+    try:
+        app.configure(fg_color=COL_DARK)
+    except Exception:
+        pass
+    try:
+        tabview.configure(
+            fg_color=COL_DARK,
+            segmented_button_fg_color=COL_PANEL,
+            segmented_button_unselected_color=COL_PANEL,
+            segmented_button_unselected_hover_color=COL_CHECK,
+            segmented_button_selected_color=COL_DL,
+            segmented_button_selected_hover_color=COL_DLH,
+            text_color=COL_TEXT,
+        )
+    except Exception:
+        pass
     try:
         tabview._segmented_button.configure(
             text_color=COL_TEXT,
@@ -408,6 +234,32 @@ def recolor_ui_live(name):
         )
     except Exception:
         pass
+
+    # Recursively recolor common interactive CTk controls
+    def _walk_recolor(parent):
+        try:
+            children = parent.winfo_children()
+        except Exception:
+            return
+        for w in children:
+            try:
+                if isinstance(w, ctk.CTkOptionMenu):
+                    w.configure(fg_color=COL_CHECK, button_color=COL_DL, button_hover_color=COL_DLH,
+                                text_color=COL_TEXT, dropdown_fg_color=COL_PANEL,
+                                dropdown_hover_color=COL_CHECK, dropdown_text_color=COL_TEXT)
+                elif isinstance(w, ctk.CTkCheckBox):
+                    w.configure(fg_color=COL_DL, hover_color=COL_DLH, border_color=COL_MUTED, text_color=COL_TEXT)
+                elif isinstance(w, ctk.CTkSlider):
+                    w.configure(button_color=COL_ACCENT, button_hover_color=COL_DLH, progress_color=COL_DL, fg_color=COL_CHECK)
+                elif isinstance(w, ctk.CTkEntry):
+                    w.configure(fg_color=COL_DARK, border_color=COL_CHECK, text_color=COL_TEXT)
+                elif isinstance(w, ctk.CTkScrollableFrame):
+                    w.configure(scrollbar_button_color=COL_CHECK, scrollbar_button_hover_color=COL_DL)
+            except Exception:
+                pass
+            _walk_recolor(w)
+
+    _walk_recolor(app)
 
     try:
         footer.configure(fg_color=COL_FOOTER)
@@ -549,51 +401,8 @@ def _stop_pulse():
     pct_label.configure(text=" 0% ")
 
 # ==========================================
-#  DOWNLOAD HISTORY
+#  PERSISTENT SETTINGS (UI serializer)
 # ==========================================
-def load_history():
-    try:
-        if os.path.exists(HISTORY_FILE):
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return []
-
-def save_history_entry(title, url, mode, size_str, quality="—", file_type="—", file_path="", thumbnail="", segment="", duration=""):
-    history = load_history()
-    history.insert(0, {
-        "time":      time.strftime("%Y-%m-%d %H:%M"),
-        "title":     title,
-        "url":       url,
-        "mode":      mode,
-        "size":      size_str,
-        "quality":   quality,
-        "file_type": file_type,
-        "file_path": file_path or "",
-        "thumbnail": thumbnail or "",
-        "segment":   segment or "",
-        "duration":  duration or "",
-    })
-    history = history[:200]
-    try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(history, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-
-# ==========================================
-#  PERSISTENT SETTINGS
-# ==========================================
-def load_settings():
-    try:
-        if os.path.exists(SETTINGS_FILE):
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return {}
-
 def save_settings():
     """Serialize all Settings-tab controls to disk."""
     try:
@@ -619,110 +428,8 @@ def save_settings():
         pass
 
 # ==========================================
-#  CROSS-PLATFORM LAUNCHERS & NOTIFIERS
+#  NOTIFIERS & UI HELPERS
 # ==========================================
-def open_folder(path):
-    if not path: return
-    try:
-        os.makedirs(path, exist_ok=True)
-    except Exception:
-        pass
-    system = platform.system()
-    try:
-        if system == "Windows":
-            os.startfile(os.path.normpath(path))
-        elif system == "Darwin":
-            subprocess.run(["open", path])
-        else:
-            subprocess.run(["xdg-open", path])
-    except Exception:
-        pass
-
-def open_file_direct(path):
-    """Launch file directly in user's default OS media player."""
-    if not path or not os.path.exists(path): return False
-    try:
-        system = platform.system()
-        if system == "Windows":
-            os.startfile(os.path.normpath(path))
-        elif system == "Darwin":
-            subprocess.run(["open", path])
-        else:
-            subprocess.run(["xdg-open", path])
-        return True
-    except Exception:
-        return False
-
-def show_in_explorer(path):
-    """Select and highlight the file inside Windows Explorer without falling back to Documents."""
-    if not path: return False
-    path = os.path.normpath(path)
-    if not os.path.exists(path):
-        folder = os.path.dirname(path)
-        if os.path.isdir(folder):
-            open_folder(folder)
-            return True
-        return False
-    try:
-        system = platform.system()
-        if system == "Windows":
-            # Passing raw string argument prevents list2cmdline from quoting '/select,' with path
-            subprocess.Popen(f'explorer /select,"{path}"')
-        elif system == "Darwin":
-            subprocess.run(["open", "-R", path])
-        else:
-            open_folder(os.path.dirname(path))
-        return True
-    except Exception:
-        try:
-            open_folder(os.path.dirname(path))
-            return True
-        except Exception:
-            return False
-
-def get_media_duration_seconds(file_path):
-    """Extract exact media duration in seconds via ffprobe safely."""
-    if not file_path or not os.path.isfile(file_path):
-        return None
-    ffprobe_candidates = []
-    if FFMPEG_DIR and os.path.isdir(FFMPEG_DIR):
-        ffprobe_candidates.append(os.path.join(FFMPEG_DIR, "ffprobe.exe" if platform.system() == "Windows" else "ffprobe"))
-    if hasattr(sys, '_MEIPASS'):
-        ffprobe_candidates.append(os.path.join(sys._MEIPASS, "ffprobe.exe" if platform.system() == "Windows" else "ffprobe"))
-    ffprobe_candidates.append("ffprobe")
-    
-    probe_bin = "ffprobe"
-    for cand in ffprobe_candidates:
-        if os.path.isfile(cand):
-            probe_bin = cand
-            break
-            
-    try:
-        creationflags = 0x08000000 if platform.system() == "Windows" else 0
-        res = subprocess.run(
-            [probe_bin, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", file_path],
-            capture_output=True, text=True, timeout=3, creationflags=creationflags
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return float(res.stdout.strip())
-    except Exception:
-        pass
-    return None
-
-def find_downloaded_file(title, mode=""):
-    """Fallback locator to find downloaded file in target folders if path was modified."""
-    if not title or title in ("—", "Unknown"): return None
-    search_dirs = [AUD_DIR if "Audio" in mode else VID_DIR, VID_DIR, AUD_DIR]
-    clean_title = re.sub(r'[^\w\s-]', '', title).lower()
-    for sdir in search_dirs:
-        if not os.path.exists(sdir): continue
-        for root, _, files in os.walk(sdir):
-            for f in files:
-                f_clean = re.sub(r'[^\w\s-]', '', f).lower()
-                if clean_title and (clean_title in f_clean or f_clean.startswith(clean_title[:18])):
-                    return os.path.join(root, f)
-    return None
-
 def send_notification(title, message):
     """Dispatch subtle sound chime and native Windows desktop toast notification."""
     # 1. Chime
@@ -758,190 +465,8 @@ def send_notification(title, message):
 # ==========================================
 #  HELPERS
 # ==========================================
-def format_size(bytes_size):
-    if not bytes_size:
-        return "Unknown"
-    size = float(bytes_size)
-    for unit in ['B', 'KB', 'MB', 'GB']:
-        if size < 1024.0:
-            return f"{size:.2f} {unit}"
-        size /= 1024.0
-    return f"{size:.2f} TB"
-
-def format_seconds_to_time(seconds):
-    """Convert float/int seconds into clean mm:ss or hh:mm:ss string."""
-    if seconds is None or seconds < 0:
-        return "00:00"
-    sec = int(round(seconds))
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    if h > 0:
-        return f"{h:02d}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
-
 def get_audio_bitrate(q_var):
     return AUDIO_BITRATE_MAP.get(q_var.get(), 256)
-
-def is_within_resolution(w, h, max_res):
-    if not max_res or max_res >= 99999:
-        return True
-    if not w and not h:
-        return True
-    short_dim = min(w, h) if (w and h) else (h or w)
-    long_dim = max(w, h) if (w and h) else (h or w)
-    max_long = int(max_res * 16 / 9) + 80
-    return (short_dim <= max_res and long_dim <= max_long)
-
-def extract_size_from_info(info, is_audio=False, audio_bitrate=None, target_quality=None):
-    if not info:
-        return 0
-    if 'entries' in info:
-        total = 0
-        for entry in info['entries']:
-            if entry:
-                total += extract_size_from_info(entry, is_audio, audio_bitrate, target_quality)
-        return total
-
-    duration = info.get('duration')
-    target_res = QUALITY_HEIGHT_MAP.get(target_quality) if target_quality else None
-
-    # 1. Direct filesize if reported for Best Available
-    if target_res is None or target_quality == "Best Available":
-        if 'requested_formats' in info:
-            sz = sum(f.get('filesize', 0) or f.get('filesize_approx', 0) or 0
-                     for f in info['requested_formats'])
-            if sz > 0:
-                return sz
-        sz = info.get('filesize', 0) or info.get('filesize_approx', 0) or 0
-        if sz > 0:
-            return sz
-
-    # 2. Estimate from stream bitrates (vbr, abr, tbr) and duration (Facebook, Instagram, TikTok)
-    formats = info.get('formats', [])
-    if formats:
-        # Find best audio bitrate
-        a_rate = audio_bitrate or 0
-        for f in formats:
-            if f.get('acodec') not in ('none', None):
-                a_rate = max(a_rate, f.get('abr') or f.get('tbr') or 48)
-        if not a_rate:
-            a_rate = 128
-
-        if is_audio:
-            return int((a_rate * 1000 * duration) / 8) if duration else 0
-
-        best_v = None
-        best_combo = None
-        for f in formats:
-            v_ok = f.get('vcodec') not in ('none', None)
-            a_ok = f.get('acodec') not in ('none', None)
-            w = f.get('width') or 0
-            h = f.get('height') or 0
-            within = is_within_resolution(w, h, target_res)
-
-            if within:
-                if v_ok and a_ok:
-                    tbr = f.get('tbr') or 0
-                    if not best_combo or tbr > (best_combo.get('tbr') or 0):
-                        best_combo = f
-                elif v_ok:
-                    vbr = f.get('vbr') or f.get('tbr') or 0
-                    if not best_v or vbr > (best_v.get('vbr') or best_v.get('tbr') or 0):
-                        best_v = f
-
-        if best_combo and best_combo.get('tbr'):
-            total_bitrate = best_combo.get('tbr')
-        else:
-            v_rate = (best_v.get('vbr') or best_v.get('tbr') or 0) if best_v else 0
-            total_bitrate = v_rate + a_rate
-
-        if duration and total_bitrate:
-            return int((total_bitrate * 1000 * duration) / 8)
-
-    return info.get('filesize', 0) or info.get('filesize_approx', 0) or 0
-
-def normalize_media_url(url):
-    """Normalize and clean various site URLs (TikTok, Twitter/X, Instagram, Facebook, Reddit, Pinterest, YouTube Music)."""
-    if not url or not isinstance(url, str):
-        return ""
-    u = url.strip()
-    
-    # ── 1. Instagram ──────────────────────────────────────────
-    u = re.sub(r'https?://(?:www\.)?(?:dd|kk|ee)?instagram(?:ez)?\.com', 'https://www.instagram.com', u, flags=re.IGNORECASE)
-    u = re.sub(r'(https?://(?:www\.)?instagram\.com)/share/(?:video|reel|reels)/([^/?#&]+)/?', r'\1/reel/\2', u, flags=re.IGNORECASE)
-    u = re.sub(r'(https?://(?:www\.)?instagram\.com)/share/p/([^/?#&]+)/?', r'\1/p/\2', u, flags=re.IGNORECASE)
-    u = re.sub(r'(https?://(?:www\.)?instagram\.com)/share/tv/([^/?#&]+)/?', r'\1/tv/\2', u, flags=re.IGNORECASE)
-    u = re.sub(r'(https?://(?:www\.)?instagram\.com)/share/([^/?#&]+)/?', r'\1/p/\2', u, flags=re.IGNORECASE)
-
-    # ── 2. Twitter / X ─────────────────────────────────────────
-    u = re.sub(r'https?://(?:www\.)?(?:vx|fx)?twitter\.com', 'https://twitter.com', u, flags=re.IGNORECASE)
-    u = re.sub(r'https?://(?:www\.)?(?:fixupx|twittpr|x)\.com', 'https://twitter.com', u, flags=re.IGNORECASE)
-
-    # ── 3. TikTok ──────────────────────────────────────────────
-    u = re.sub(r'https?://(?:www\.)?(?:vx-?tiktok|tiktxk|vxtik)\.com', 'https://www.tiktok.com', u, flags=re.IGNORECASE)
-    u = re.sub(r'https?://m\.tiktok\.com/v/([^/?#&]+)/?', r'https://www.tiktok.com/@user/video/\1', u, flags=re.IGNORECASE)
-
-    # ── 4. Facebook ────────────────────────────────────────────
-    u = re.sub(r'https?://m\.facebook\.com', 'https://www.facebook.com', u, flags=re.IGNORECASE)
-    u = re.sub(r'https?://(?:web|touch|mbasic)\.facebook\.com', 'https://www.facebook.com', u, flags=re.IGNORECASE)
-
-    # ── 5. YouTube & YouTube Music ─────────────────────────────
-    u = re.sub(r'https?://music\.youtube\.com/watch\?v=([^&#]+)', r'https://www.youtube.com/watch?v=\1', u, flags=re.IGNORECASE)
-
-    # ── 6. Reddit ──────────────────────────────────────────────
-    u = re.sub(r'https?://(?:www\.)?redd\.it/([^/?#&]+)/?', r'https://www.reddit.com/comments/\1', u, flags=re.IGNORECASE)
-
-    # ── 7. Universal Query Tracking Cleaner ────────────────────
-    track_pattern = r'[?&](utm_[a-zA-Z_]+|igsh|ig_mid|ig_rid|mibextid|rdid|si|fbclid|gclid|feature|ref|ref_src|source|is_from_webapp|sender_device|_r|_t|share_item_id|s)=[^&#]*'
-    while re.search(track_pattern, u, flags=re.IGNORECASE):
-        u = re.sub(track_pattern, '', u, flags=re.IGNORECASE)
-        u = re.sub(r'\?&+', '?', u)
-        u = re.sub(r'[?&]$', '', u)
-        
-    return u
-
-def detect_url_type(url):
-    if not url:
-        return "unknown"
-    u = normalize_media_url(url).lower()
-    if "list=" in u:
-        return "playlist"
-    if any(x in u for x in ["youtu.be/", "watch?v=", "youtube.com/shorts/", "tiktok.com/", "twitter.com/", "x.com/", "fb.watch/", "facebook.com/reel/", "facebook.com/watch", "facebook.com/share/", "facebook.com/story.php", "facebook.com/video.php", "vimeo.com/", "reddit.com/", "pin.it/"]):
-        return "video"
-    if any(x in u for x in ["instagram.com/p/", "instagram.com/reel/", "instagram.com/reels/", "instagram.com/tv/", "instagram.com/stories/"]):
-        return "video"
-    return "unknown"
-
-def extract_better_metadata(info, default_title="Unknown"):
-    title = info.get('title') or info.get('id')
-    thumb = info.get('thumbnail')
-    
-    if not thumb and info.get('thumbnails'):
-        thumb = info['thumbnails'][-1].get('url')
-        
-    if not title and 'entries' in info and info['entries']:
-        first = info['entries'][0]
-        if first:
-            title = first.get('title') or first.get('id')
-            if not thumb:
-                thumb = first.get('thumbnail')
-                if not thumb and first.get('thumbnails'):
-                    thumb = first['thumbnails'][-1].get('url')
-                    
-    return title or default_title, thumb
-
-def parse_rate_limit(text):
-    text = text.strip().upper()
-    if not text:
-        return None
-    try:
-        if text.endswith('M'):
-            return int(float(text[:-1]) * 1024 * 1024)
-        if text.endswith('K'):
-            return int(float(text[:-1]) * 1024)
-        return int(text)
-    except ValueError:
-        return None
 
 # ==========================================
 #  CLIPBOARD PASTE HELPERS
@@ -969,13 +494,17 @@ def bind_text_change_clear(textbox, info_box, stale_banner=None):
     textbox.bind("<KeyRelease>", on_change)
 
 def attach_auto_check(vars_list, entry_widget, check_action):
+    timer_ref = [None]
     def _on_change(*_):
         try:
             val = entry_widget.get().strip()
         except TypeError:
             val = entry_widget.get("1.0", "end").strip()
         if val:
-            app.after(100, check_action)
+            if timer_ref[0] is not None:
+                try: app.after_cancel(timer_ref[0])
+                except Exception: pass
+            timer_ref[0] = app.after(180, check_action)
     for v in vars_list:
         v.trace_add("write", _on_change)
 
@@ -1040,6 +569,7 @@ def trigger_stop():
     for jid, ev in list(global_queue.cancel_events.items()):
         try: ev.set()
         except: pass
+    kill_active_job_children()
     current = tabview.get()
     app.after(0, lambda: set_status("⏹  Aborting… cleaning up.", COL_ERR, current))
 
@@ -1297,37 +827,6 @@ def get_global_opts():
         pass
     return opts
 
-def parse_timestamp(text):
-    """Convert hh:mm:ss, mm:ss, raw seconds, or '1m 30s' string to float seconds.
-    Returns None if text is empty or invalid."""
-    if text is None:
-        return None
-    text = str(text).strip().lower()
-    if not text:
-        return None
-    if text in ("0", "00:00", "00:00:00", "0.0"):
-        return 0.0
-    
-    if re.search(r'[hms]', text):
-        total = 0.0
-        h = re.search(r'(\d+)\s*h', text)
-        m = re.search(r'(\d+)\s*m', text)
-        s = re.search(r'(\d+(?:\.\d+)?)\s*s', text)
-        if h: total += int(h.group(1)) * 3600
-        if m: total += int(m.group(1)) * 60
-        if s: total += float(s.group(1))
-        return total
-
-    parts = text.split(":")
-    try:
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-        elif len(parts) == 2:
-            return int(parts[0]) * 60 + float(parts[1])
-        return float(text)
-    except (ValueError, IndexError):
-        return None
-
 # ==========================================
 #  OPTION BUILDERS
 # ==========================================
@@ -1348,28 +847,30 @@ def get_video_opts(q_var, sub_var, fmt_var, target_dir,
     # Always include global options (cookies, proxy, retries) for analysis & downloads
     opts.update(get_global_opts())
 
+    s_sec = parse_timestamp(start_time) if not for_analysis else None
+    e_sec = parse_timestamp(end_time) if not for_analysis else None
+    is_clip = (s_sec is not None or e_sec is not None)
+    clip_tag = " [Clip]" if is_clip else ""
+
     if items_list:
         opts['playlist_items'] = items_list
         opts['outtmpl'] = os.path.join(
             target_dir, '%(playlist_title).100s',
-            '%(playlist_index)02d - %(title).120s.%(ext)s')
+            f'%(playlist_index)02d - %(title).110s{clip_tag}.%(ext)s')
     else:
-        opts['outtmpl'] = os.path.join(target_dir, '%(title).150s.%(ext)s')
+        opts['outtmpl'] = os.path.join(target_dir, f'%(title).140s{clip_tag}.%(ext)s')
 
     if not for_analysis:
         opts['progress_hooks'] = [progress_hook]
         
-        s_sec = parse_timestamp(start_time)
-        e_sec = parse_timestamp(end_time)
-        if s_sec is not None or e_sec is not None:
-            opts['download_ranges'] = yt_dlp.utils.download_range_func(
-                None, [(s_sec or 0.0, e_sec if e_sec is not None else float('inf'))])
-            opts['force_keyframes_at_cuts'] = True
+        if is_clip:
+            opts['download_sections'] = f"*{s_sec or 0.0}-{e_sec if e_sec is not None else 'inf'}"
+            opts['force_keyframes_at_cuts'] = False
         
         postprocessors = []
         
         sub_choice = sub_var.get() if sub_var else "None"
-        if sub_choice not in ("None", "[MKV Required]"):
+        if sub_choice not in ("None", "[MKV Required]", "MKV Only"):
             lang_codes = SUBTITLE_LANG_MAP.get(sub_choice, ["en"])
             opts['writesubtitles'] = True
             opts['writeautomaticsub'] = True
@@ -1430,23 +931,25 @@ def get_audio_opts(q_var, fmt_var, target_dir,
     # Always include global options (cookies, proxy, retries) for analysis & downloads
     opts.update(get_global_opts())
 
+    s_sec = parse_timestamp(start_time) if not for_analysis else None
+    e_sec = parse_timestamp(end_time) if not for_analysis else None
+    is_clip = (s_sec is not None or e_sec is not None)
+    clip_tag = " [Clip]" if is_clip else ""
+
     if items_list:
         opts['playlist_items'] = items_list
         opts['outtmpl'] = os.path.join(
             target_dir, '%(playlist_title).100s',
-            '%(playlist_index)02d - %(title).120s.%(ext)s')
+            f'%(playlist_index)02d - %(title).110s{clip_tag}.%(ext)s')
     else:
-        opts['outtmpl'] = os.path.join(target_dir, '%(title).150s.%(ext)s')
+        opts['outtmpl'] = os.path.join(target_dir, f'%(title).140s{clip_tag}.%(ext)s')
 
     if not for_analysis:
         opts['progress_hooks'] = [progress_hook]
         
-        s_sec = parse_timestamp(start_time)
-        e_sec = parse_timestamp(end_time)
-        if s_sec is not None or e_sec is not None:
-            opts['download_ranges'] = yt_dlp.utils.download_range_func(
-                None, [(s_sec or 0.0, e_sec if e_sec is not None else float('inf'))])
-            opts['force_keyframes_at_cuts'] = True
+        if is_clip:
+            opts['download_sections'] = f"*{s_sec or 0.0}-{e_sec if e_sec is not None else 'inf'}"
+            opts['force_keyframes_at_cuts'] = False
         
         postprocessors = [
             {'key': 'FFmpegExtractAudio',
@@ -1456,9 +959,11 @@ def get_audio_opts(q_var, fmt_var, target_dir,
         if global_sponsorblock_var.get():
             postprocessors.append({'key': 'SponsorBlock', 'categories': ['sponsor', 'intro', 'outro']})
         if global_metadata_var.get():
-            opts['writethumbnail'] = True
+            if fmt_choice != "wav":
+                opts['writethumbnail'] = True
             postprocessors.append({'key': 'FFmpegMetadata', 'add_chapters': True, 'add_metadata': True})
-            postprocessors.append({'key': 'EmbedThumbnail', 'already_have_thumbnail': False})
+            if fmt_choice != "wav":
+                postprocessors.append({'key': 'EmbedThumbnail', 'already_have_thumbnail': False})
             
         opts['postprocessors'] = postprocessors
 
@@ -1731,6 +1236,7 @@ class JobQueue:
                 j["status"] = "Paused"
                 if jid in self.cancel_events:
                     self.cancel_events[jid].set()
+                kill_active_job_children()
         save_queue()
         app.after(0, refresh_queue_tab)
         
@@ -1759,6 +1265,7 @@ class JobQueue:
                 j["progress_pct"] = 0.0
                 if jid in self.cancel_events:
                     self.cancel_events[jid].set()
+                kill_active_job_children()
             else:
                 self.jobs.remove(j)
         save_queue()
@@ -1801,6 +1308,8 @@ class JobQueue:
         jid = job["id"]
         job_cancel = self.cancel_events.get(jid)
         
+        last_hook_time = [0.0]
+
         def _job_progress_hook(d):
             if job_cancel and job_cancel.is_set():
                 raise ValueError("PROCESS_CANCELLED")
@@ -1828,12 +1337,19 @@ class JobQueue:
                 job['last_downloading_size'] = total
                 job['speed_bytes'] = d.get('speed') or 0
                 if not is_sub and not is_thumb:
+                    last_hook_time[0] = time.time()
                     try:
                         item_pct = float(percent_str.replace('%', '')) / 100.0
                         if playlist_idx and playlist_count and int(playlist_count) > 1:
-                            job['progress_pct'] = min(1.0, max(0.0, ((int(playlist_idx) - 1) + item_pct) / int(playlist_count)))
+                            new_pct = min(1.0, max(0.0, ((int(playlist_idx) - 1) + item_pct) / int(playlist_count)))
                         else:
-                            job['progress_pct'] = item_pct
+                            new_pct = item_pct
+                        # Keep progress monotonic for single-file downloads
+                        if not (playlist_idx and playlist_count and int(playlist_count) > 1):
+                            new_pct = max(job.get('progress_pct', 0.0), min(0.99, new_pct))
+                        job['progress_pct'] = new_pct
+                        pct_disp = int(new_pct * 100)
+                        app.after(0, lambda p=new_pct, t=pct_disp: (progress_bar.set(p), pct_label.configure(text=f" {t}% ")))
                     except Exception:
                         pass
                     job['progress_text'] = f"{prefix}{percent_str}  |  {speed}  |  ETA: {eta}"
@@ -1842,12 +1358,15 @@ class JobQueue:
                 
             elif d['status'] == 'finished':
                 if not is_sub and not is_thumb:
+                    last_hook_time[0] = time.time()
                     if playlist_idx and playlist_count and int(playlist_count) > 1:
                         job['progress_pct'] = min(1.0, float(int(playlist_idx)) / int(playlist_count))
                     else:
                         job['progress_pct'] = 1.0
                     job['speed_bytes'] = 0
                     job['progress_text'] = f"{prefix}Muxing & finalizing..." if prefix else "Muxing & finalizing..."
+                else:
+                    job['progress_text'] = f"{prefix}Downloading media..." if prefix else "Downloading media..."
 
         opts_copy = dict(job["opts"])
         hooks = opts_copy.get("progress_hooks", [])
@@ -1856,224 +1375,356 @@ class JobQueue:
         app.after(0, lambda: progress_bar.set(0))
         app.after(0, lambda: set_status(f"Downloading: {job['hint']}", COL_ACCENT, job['tab']))
         
-        try:
-            with yt_dlp.YoutubeDL(opts_copy) as ydl:
-                for link in job["links"]:
-                    if job_cancel and job_cancel.is_set(): raise ValueError("PROCESS_CANCELLED")
-                    
-                    t_hint = job["hint"] or link
-                    expected_fpath = ""
-                    pre_info = None
-                    try:
-                        pre_info = ydl.extract_info(link, download=False)
-                        if pre_info:
-                            t_hint, _ = extract_better_metadata(pre_info, t_hint)
-                            expected_fpath = ydl.prepare_filename(pre_info)
-                    except Exception:
-                        pass
+        stop_watchdog = threading.Event()
+        
+        def _watchdog_loop():
+            tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
+            est_bytes = 0
+            sz_str = job.get("size", "")
+            if sz_str and sz_str != "Unknown":
+                try:
+                    m = re.search(r'([\d.]+)\s*(MB|KB|GB)', sz_str, re.I)
+                    if m:
+                        val, unit = float(m.group(1)), m.group(2).upper()
+                        mult = {"GB": 1024**3, "MB": 1024**2, "KB": 1024}.get(unit, 1024**2)
+                        est_bytes = int(val * mult)
+                except Exception:
+                    pass
 
-                    info = None
-                    MEDIA_EXTS = ('.mp4', '.mkv', '.webm', '.avi', '.mov', '.flv', '.ts', '.m4v',
-                                  '.mp3', '.m4a', '.wav', '.opus', '.flac', '.aac', '.ogg', '.wma')
+            last_bytes = 0
+            last_time = time.time()
+            
+            while not stop_watchdog.is_set():
+                if (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set():
+                    kill_active_job_children()
+                    break
                     
-                    max_retries = 3
-                    try: max_retries = int(global_retries_var.get())
-                    except Exception: pass
-                    attempt = 0
-                    
-                    while True:
-                        try:
-                            info = ydl.extract_info(link, download=True)
+                try:
+                    if os.path.isdir(tgt_dir):
+                        parts = [os.path.join(tgt_dir, f) for f in os.listdir(tgt_dir) if f.endswith('.part')]
+                        if parts:
+                            latest = max(parts, key=os.path.getmtime)
+                            if time.time() - os.path.getmtime(latest) < 20:
+                                cur_b = os.path.getsize(latest)
+                                now = time.time()
+                                dt = max(0.1, now - last_time)
+                                if dt >= 0.4:
+                                    speed = max(0, int((cur_b - last_bytes) / dt))
+                                    last_bytes = cur_b
+                                    last_time = now
+                                    speed_s = f"{format_size(speed)}/s" if speed > 0 else ""
+                                    
+                                    if time.time() - last_hook_time[0] > 1.5:
+                                        if est_bytes > 0:
+                                            pct = max(job.get('progress_pct', 0.0), min(0.99, cur_b / est_bytes))
+                                            pct_disp = int(pct * 100)
+                                            job['progress_pct'] = pct
+                                            seg_tag = f" ✂ {job['segment']}" if job.get('segment') else ""
+                                            job['progress_text'] = f"{pct_disp}%  |  {format_size(cur_b)} of ~{format_size(est_bytes)}  |  {speed_s}{seg_tag}".strip(" |")
+                                            app.after(0, lambda p=pct, t=pct_disp: (progress_bar.set(p), pct_label.configure(text=f" {t}% ")))
+                                        else:
+                                            job['progress_text'] = f"Downloading: {format_size(cur_b)}  |  {speed_s}".strip(" |")
+                except Exception:
+                    pass
+                time.sleep(0.3)
+
+        watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True)
+        watchdog_thread.start()
+
+        def _run_ytdlp_download(link_url):
+            """Execute standalone yt-dlp.exe for a single link with live progress & instant cancel."""
+            prog_tpl = (
+                "download:HEDRA_PROG|%(progress.status)s|%(progress._percent_str)s|"
+                "%(progress._speed_str)s|%(progress._eta_str)s|%(progress._total_bytes_str)s|"
+                "%(progress._total_bytes_estimate_str)s|%(progress.speed)s|"
+                "%(info.playlist_index)s|%(info.playlist_count)s|%(progress.filename)s"
+            )
+            extra = [
+                '--newline', '--progress',
+                '--progress-template', prog_tpl,
+                '--print', 'after_move:HEDRA_FILE:%(filepath)s',
+                '--print', 'after_move:HEDRA_INFO:%(title)s|%(duration)s|%(thumbnail)s',
+            ]
+            cmd = build_ytdlp_cmd(opts_copy, url=link_url, extra_args=extra)
+            creationflags = 0x08000000 if platform.system() == "Windows" else 0
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', creationflags=creationflags
+            )
+            with _ACTIVE_PROCS_LOCK:
+                _ACTIVE_YTDLP_PROCS.add(proc)
+
+            dl_fpath = ""
+            dl_info = {}
+            tail_lines = []
+
+            try:
+                for raw_line in proc.stdout:
+                    if (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set():
+                        _terminate_proc_tree(proc)
+                        raise ValueError("PROCESS_CANCELLED")
+
+                    line = raw_line.rstrip('\r\n')
+                    if not line:
+                        continue
+
+                    if line.startswith("HEDRA_PROG|"):
+                        parts = line.split("|", 10)
+                        if len(parts) >= 11:
+                            _, st, pct_s, spd_s, eta_s, tot_s, est_s, spd_num, pl_i, pl_c, fname = parts
+                            hook_d = {
+                                'status': st.strip(),
+                                '_percent_str': '' if pct_s == 'NA' else pct_s,
+                                '_speed_str': 'N/A' if spd_s == 'NA' else spd_s,
+                                '_eta_str': 'N/A' if eta_s == 'NA' else eta_s,
+                                '_total_bytes_str': None if tot_s == 'NA' else tot_s,
+                                '_total_bytes_estimate_str': None if est_s == 'NA' else est_s,
+                                'speed': float(spd_num) if spd_num not in ('NA', '', 'None') else 0,
+                                'filename': '' if fname == 'NA' else fname,
+                                'info_dict': {
+                                    'playlist_index': int(pl_i) if pl_i.isdigit() else None,
+                                    'playlist_count': int(pl_c) if pl_c.isdigit() else None,
+                                },
+                            }
+                            _job_progress_hook(hook_d)
+                        continue
+
+                    if line.startswith("HEDRA_FILE:"):
+                        cand_fp = line[len("HEDRA_FILE:"):].strip()
+                        if cand_fp and cand_fp != "NA":
+                            dl_fpath = cand_fp
+                        continue
+
+                    if line.startswith("HEDRA_INFO:"):
+                        info_raw = line[len("HEDRA_INFO:"):].split("|", 2)
+                        if len(info_raw) >= 1 and info_raw[0] not in ("", "NA"):
+                            dl_info["title"] = info_raw[0]
+                        if len(info_raw) >= 2 and info_raw[1] not in ("", "NA"):
+                            try: dl_info["duration"] = float(info_raw[1])
+                            except Exception: pass
+                        if len(info_raw) >= 3 and info_raw[2] not in ("", "NA"):
+                            dl_info["thumbnail"] = info_raw[2]
+                        continue
+
+                    tail_lines.append(line)
+                    if len(tail_lines) > 25:
+                        tail_lines.pop(0)
+
+                proc.wait()
+                if (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set():
+                    raise ValueError("PROCESS_CANCELLED")
+                if proc.returncode != 0 and not (dl_fpath and os.path.isfile(dl_fpath)):
+                    err_lines = [l for l in tail_lines if "ERROR:" in l]
+                    err_msg = err_lines[-1] if err_lines else (tail_lines[-1] if tail_lines else f"yt-dlp exited with code {proc.returncode}")
+                    raise RuntimeError(err_msg)
+                return dl_fpath, dl_info
+            finally:
+                with _ACTIVE_PROCS_LOCK:
+                    _ACTIVE_YTDLP_PROCS.discard(proc)
+
+        try:
+            ensure_ytdlp_binary()
+            for link in job["links"]:
+                if job_cancel and job_cancel.is_set(): raise ValueError("PROCESS_CANCELLED")
+                
+                t_hint = job["hint"] or link
+                expected_fpath = ""
+                pre_info = None
+                try:
+                    pre_info = run_ytdlp_json(opts_copy, link, cancel_ev=job_cancel, global_cancel_ev=cancel_event)
+                    if pre_info:
+                        t_hint, _ = extract_better_metadata(pre_info, t_hint)
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
+
+                info = None
+                fpath = ""
+                MEDIA_EXTS = ('.mp4', '.mkv', '.webm', '.avi', '.mov', '.flv', '.ts', '.m4v',
+                              '.mp3', '.m4a', '.wav', '.opus', '.flac', '.aac', '.ogg', '.wma')
+                
+                max_retries = 3
+                try: max_retries = int(global_retries_var.get())
+                except Exception: pass
+                attempt = 0
+                
+                while True:
+                    try:
+                        fpath, dl_meta = _run_ytdlp_download(link)
+                        info = dict(pre_info) if isinstance(pre_info, dict) else {}
+                        if dl_meta:
+                            info.update({k: v for k, v in dl_meta.items() if v})
+                        if fpath:
+                            info['_filename'] = fpath
+                        break
+                    except Exception as dl_err:
+                        if (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set():
+                            raise
+                        found_file = ""
+                        if expected_fpath and os.path.isfile(expected_fpath) and expected_fpath.lower().endswith(MEDIA_EXTS) and os.path.getsize(expected_fpath) > 1024:
+                            found_file = expected_fpath
+                        else:
+                            tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
+                            if os.path.isdir(tgt_dir):
+                                candidates = [os.path.join(tgt_dir, f) for f in os.listdir(tgt_dir)
+                                              if f.lower().endswith(MEDIA_EXTS)]
+                                if candidates:
+                                    latest = max(candidates, key=os.path.getmtime)
+                                    if time.time() - os.path.getmtime(latest) < 180 and os.path.getsize(latest) > 1024:
+                                        found_file = latest
+                        
+                        if found_file:
+                            fpath = found_file
+                            info = pre_info or {"title": t_hint, "_filename": fpath}
                             break
-                        except Exception as dl_err:
-                            if (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set():
-                                raise
-                            found_file = ""
-                            if expected_fpath and os.path.isfile(expected_fpath) and expected_fpath.lower().endswith(MEDIA_EXTS) and os.path.getsize(expected_fpath) > 1024:
-                                found_file = expected_fpath
-                            else:
+                        
+                        err_l = str(dl_err).lower()
+                        if any(k in err_l for k in ["login required", "checkpoint", "rate-limit", "rate limited", "unauthorized", "http error 401", "401", "403", "copyright"]):
+                            try:
                                 tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
                                 if os.path.isdir(tgt_dir):
-                                    candidates = [os.path.join(tgt_dir, f) for f in os.listdir(tgt_dir)
-                                                  if f.lower().endswith(MEDIA_EXTS)]
-                                    if candidates:
-                                        latest = max(candidates, key=os.path.getmtime)
-                                        if time.time() - os.path.getmtime(latest) < 180 and os.path.getsize(latest) > 1024:
-                                            found_file = latest
+                                    for f in os.listdir(tgt_dir):
+                                        if f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png')):
+                                            fp = os.path.join(tgt_dir, f)
+                                            if time.time() - os.path.getmtime(fp) < 180:
+                                                try: os.remove(fp)
+                                                except Exception: pass
+                            except Exception:
+                                pass
+                            raise dl_err
                             
-                            if found_file:
-                                fpath = found_file
-                                info = pre_info or {"title": t_hint, "_filename": fpath}
-                                break
+                        attempt += 1
+                        if attempt > max_retries:
+                            try:
+                                tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
+                                if os.path.isdir(tgt_dir):
+                                    for f in os.listdir(tgt_dir):
+                                        if f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png')):
+                                            fp = os.path.join(tgt_dir, f)
+                                            if time.time() - os.path.getmtime(fp) < 180:
+                                                try: os.remove(fp)
+                                                except Exception: pass
+                            except Exception:
+                                pass
+                            raise dl_err
                             
-                            err_l = str(dl_err).lower()
-                            if any(k in err_l for k in ["login required", "checkpoint", "rate-limit", "rate limited", "unauthorized", "http error 401", "401", "403", "copyright"]):
-                                try:
-                                    tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
-                                    if os.path.isdir(tgt_dir):
-                                        for f in os.listdir(tgt_dir):
-                                            if f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png')):
-                                                fp = os.path.join(tgt_dir, f)
-                                                if time.time() - os.path.getmtime(fp) < 180:
-                                                    try: os.remove(fp)
-                                                    except Exception: pass
-                                except Exception:
-                                    pass
-                                raise dl_err
-                                
-                            attempt += 1
-                            if attempt > max_retries:
-                                try:
-                                    tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
-                                    if os.path.isdir(tgt_dir):
-                                        for f in os.listdir(tgt_dir):
-                                            if f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png')):
-                                                fp = os.path.join(tgt_dir, f)
-                                                if time.time() - os.path.getmtime(fp) < 180:
-                                                    try: os.remove(fp)
-                                                    except Exception: pass
-                                except Exception:
-                                    pass
-                                raise dl_err
-                                
-                            backoff = min(2 ** attempt, 16)
-                            job["progress_text"] = f"Network drop. Retry {attempt}/{max_retries} in {backoff}s..."
-                            app.after(0, refresh_queue_tab)
-                            for _ in range(backoff * 2):
-                                if (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set():
-                                    raise ValueError("PROCESS_CANCELLED")
-                                time.sleep(0.5)
-                            
-                    if not info and pre_info:
-                        info = pre_info
-                    if not info:
-                        info = {"title": t_hint}
+                        backoff = min(2 ** attempt, 16)
+                        job["progress_text"] = f"Network drop. Retry {attempt}/{max_retries} in {backoff}s..."
+                        app.after(0, refresh_queue_tab)
+                        for _ in range(backoff * 2):
+                            if (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set():
+                                raise ValueError("PROCESS_CANCELLED")
+                            time.sleep(0.5)
                         
-                    t_hint = job["hint"] or link
-                    title, _ = extract_better_metadata(info, t_hint)
-                    sz = extract_size_from_info(info, "Audio" in job["mode"])
-                    if sz: sz_str = format_size(sz)
-                    elif job.get('last_downloading_size', 'Unknown') != 'Unknown': sz_str = job['last_downloading_size']
-                    else: sz_str = job.get("size", "—")
+                if not info and pre_info:
+                    info = pre_info
+                if not info:
+                    info = {"title": t_hint}
                     
-                    if job["hint"] == link or job["hint"] == "Link 1":
-                        job["hint"] = title
-                        
-                    # Extract downloaded output file path on disk
+                t_hint = job["hint"] or link
+                title, _ = extract_better_metadata(info, t_hint)
+                sz = extract_size_from_info(info, "Audio" in job["mode"])
+                if sz: sz_str = format_size(sz)
+                elif job.get('last_downloading_size', 'Unknown') != 'Unknown': sz_str = job['last_downloading_size']
+                else: sz_str = job.get("size", "—")
+                
+                if job["hint"] == link or job["hint"] == "Link 1":
+                    job["hint"] = title
+                    
+                # Extract downloaded output file path on disk
+                if not fpath:
                     fpath = info.get('_filename') or info.get('filename') or expected_fpath or ""
-                    if not fpath and 'requested_downloads' in info and info['requested_downloads']:
-                        fpath = info['requested_downloads'][0].get('filepath') or ""
-                    if not fpath:
-                        try: fpath = ydl.prepare_filename(info)
-                        except Exception: pass
-                    if not fpath or not os.path.isfile(fpath) or not fpath.lower().endswith(MEDIA_EXTS):
-                        tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
-                        if os.path.isdir(tgt_dir):
-                            candidates = [os.path.join(tgt_dir, f) for f in os.listdir(tgt_dir)
-                                          if f.lower().endswith(MEDIA_EXTS)]
-                            if candidates:
-                                latest = max(candidates, key=os.path.getmtime)
-                                if time.time() - os.path.getmtime(latest) < 180 and os.path.getsize(latest) > 1024:
-                                    fpath = latest
-                            
-                    # Common FFmpeg environment
-                    ffmpeg_exe = os.path.join(FFMPEG_DIR, "ffmpeg.exe") if os.path.isdir(FFMPEG_DIR) and os.path.isfile(os.path.join(FFMPEG_DIR, "ffmpeg.exe")) else "ffmpeg"
-                    creationflags = 0x08000000 if os.name == 'nt' else 0
+                if not fpath and 'requested_downloads' in info and info['requested_downloads']:
+                    fpath = info['requested_downloads'][0].get('filepath') or ""
+                if not fpath or not os.path.isfile(fpath) or not fpath.lower().endswith(MEDIA_EXTS):
+                    tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
+                    if os.path.isdir(tgt_dir):
+                        candidates = [os.path.join(tgt_dir, f) for f in os.listdir(tgt_dir)
+                                      if f.lower().endswith(MEDIA_EXTS)]
+                        if candidates:
+                            latest = max(candidates, key=os.path.getmtime)
+                            if time.time() - os.path.getmtime(latest) < 180 and os.path.getsize(latest) > 1024:
+                                fpath = latest
 
-                    # 🔊 Audio Volume Booster & Silence Trimmer (Video & Audio)
-                    vol_boost = job.get("volume_boost", "Normal (0 dB)")
-                    trim_silence = job.get("trim_silence", False)
-                    if fpath and os.path.isfile(fpath) and (("+" in vol_boost) or trim_silence):
-                        try:
-                            af_filters = []
-                            if "+" in vol_boost:
-                                db_val = vol_boost.split()[0].replace("+", "")
-                                af_filters.append(f"volume={db_val}")
-                            if trim_silence:
-                                af_filters.append("silenceremove=start_periods=1:start_duration=0.3:start_threshold=-45dB:stop_periods=1:stop_duration=0.3:stop_threshold=-45dB")
-                            
-                            if af_filters:
-                                app.after(0, lambda: set_status(f"🔊 Enhancing audio: {job['hint']}", COL_ACCENT, job["tab"]))
-                                job["progress_text"] = "Enhancing audio..."
-                                app.after(0, refresh_queue_tab)
-                                
-                                filter_str = ",".join(af_filters)
-                                fdir, fname = os.path.split(fpath)
-                                fbase, fext = os.path.splitext(fname)
-                                temp_aud = os.path.join(fdir, f"{fbase}_temp_enhanced{fext}")
-                                
-                                is_aud = "Audio" in job.get("mode", "")
-                                if is_aud:
-                                    aud_cmd = [ffmpeg_exe, "-y", "-i", fpath, "-af", filter_str, temp_aud]
-                                else:
-                                    aud_cmd = [ffmpeg_exe, "-y", "-i", fpath, "-c:v", "copy", "-af", filter_str, "-c:a", "aac", "-b:a", "192k", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", temp_aud]
-                                
-                                a_proc = subprocess.run(aud_cmd, capture_output=True, creationflags=creationflags)
-                                if a_proc.returncode == 0 and os.path.isfile(temp_aud) and os.path.getsize(temp_aud) > 0:
+                # Clean up leftover subtitle & thumbnail sidecar files when embedding
+                try:
+                    sub_m = global_sub_mode_var.get() if 'global_sub_mode_var' in globals() else "Embed in Video"
+                    if fpath and os.path.isfile(fpath):
+                        fdir, fname = os.path.split(fpath)
+                        fbase, _ = os.path.splitext(fname)
+                        for side_f in os.listdir(fdir):
+                            if side_f.startswith(fbase + "."):
+                                low_sf = side_f.lower()
+                                if ("Embed in Video" in sub_m and low_sf.endswith(('.srt', '.vtt', '.ass', '.lrc'))) or low_sf.endswith(('.jpg', '.jpeg', '.png', '.webp')):
                                     try:
-                                        os.replace(temp_aud, fpath)
-                                        sz_str = format_size(os.path.getsize(fpath))
-                                    except Exception:
-                                        if os.path.isfile(temp_aud):
-                                            try: os.remove(temp_aud)
-                                            except Exception: pass
-                                else:
-                                    if os.path.isfile(temp_aud):
-                                        try: os.remove(temp_aud)
-                                        except Exception: pass
-                        except Exception:
-                            pass
-
-                    # Clean up any leftover subtitle files if mode was Embed in Video
-                    try:
-                        sub_m = global_sub_mode_var.get() if 'global_sub_mode_var' in globals() else "Embed in Video"
-                        if "Embed in Video" in sub_m and fpath and os.path.isfile(fpath):
-                            fdir, fname = os.path.split(fpath)
-                            fbase, _ = os.path.splitext(fname)
-                            for sub_f in os.listdir(fdir):
-                                if sub_f.startswith(fbase + ".") and sub_f.lower().endswith(('.srt', '.vtt', '.ass', '.lrc')):
-                                    try:
-                                        os.remove(os.path.join(fdir, sub_f))
+                                        os.remove(os.path.join(fdir, side_f))
                                     except Exception:
                                         pass
+                except Exception:
+                    pass
+                    
+                # Fix clip container duration header if muxing inherited original full duration
+                seg = job.get("segment") or ""
+                if seg and "-" in seg and fpath and os.path.isfile(fpath):
+                    try:
+                        s_p, e_p = seg.split("-", 1)
+                        s_v, e_v = parse_timestamp(s_p), parse_timestamp(e_p)
+                        if s_v is not None and e_v is not None and e_v > s_v:
+                            clip_dur = e_v - s_v
+                            disk_sec = get_media_duration_seconds(fpath)
+                            if disk_sec and disk_sec > clip_dur + 5.0:
+                                ffmpeg_exe = os.path.join(FFMPEG_DIR, "ffmpeg.exe") if os.path.isdir(FFMPEG_DIR) and os.path.isfile(os.path.join(FFMPEG_DIR, "ffmpeg.exe")) else "ffmpeg"
+                                fdir, fname = os.path.split(fpath)
+                                fbase, fext = os.path.splitext(fname)
+                                tmp_fix = os.path.join(fdir, f"{fbase}_durfix{fext}")
+                                cflags = 0x08000000 if os.name == 'nt' else 0
+                                fix_res = subprocess.run(
+                                    [ffmpeg_exe, "-y", "-i", fpath, "-t", f"{clip_dur:.3f}", "-c", "copy", "-map", "0", "-avoid_negative_ts", "make_zero", tmp_fix],
+                                    capture_output=True, creationflags=cflags
+                                )
+                                if fix_res.returncode == 0 and os.path.isfile(tmp_fix) and os.path.getsize(tmp_fix) > 1024:
+                                    os.replace(tmp_fix, fpath)
+                                elif os.path.isfile(tmp_fix):
+                                    os.remove(tmp_fix)
                     except Exception:
                         pass
-                        
-                    # Determine true physical file size on disk
-                    if fpath and os.path.isfile(fpath):
-                        try:
-                            disk_b = os.path.getsize(fpath)
-                            if disk_b > 0:
-                                sz_str = format_size(disk_b)
-                                job["size"] = sz_str
-                        except Exception:
-                            pass
 
-                    # Determine media duration for history
-                    dur_str = ""
-                    seg = job.get("segment") or ""
-                    if seg and "-" in seg:
-                        try:
-                            s_p, e_p = seg.split("-", 1)
-                            s_v, e_v = parse_timestamp(s_p), parse_timestamp(e_p)
-                            if s_v is not None and e_v is not None and e_v > s_v:
-                                dur_str = format_duration(e_v - s_v)
-                        except Exception:
-                            pass
-                    if not dur_str and isinstance(info, dict):
-                        tot_dur = info.get("duration")
-                        if tot_dur and tot_dur > 0:
-                            dur_str = format_duration(tot_dur)
-                    if not dur_str and fpath and os.path.isfile(fpath):
-                        disk_sec = get_media_duration_seconds(fpath)
-                        if disk_sec and disk_sec > 0:
-                            dur_str = format_duration(disk_sec)
+                # Determine true physical file size on disk
+                if fpath and os.path.isfile(fpath):
+                    try:
+                        disk_b = os.path.getsize(fpath)
+                        if disk_b > 0:
+                            sz_str = format_size(disk_b)
+                            job["size"] = sz_str
+                    except Exception:
+                        pass
 
-                    _, best_thumb = extract_better_metadata(info if isinstance(info, dict) else {}, title)
-                    if not best_thumb and isinstance(info, dict):
-                        best_thumb = info.get("thumbnail") or ""
-                    save_history_entry(title, link, job["mode"], sz_str, job.get("quality", "—"), job.get("file_type", "—"), file_path=fpath, thumbnail=best_thumb, segment=seg, duration=dur_str)
-                    job["fpath"] = fpath
+                # Determine media duration for history
+                dur_str = ""
+                seg = job.get("segment") or ""
+                if seg and "-" in seg:
+                    try:
+                        s_p, e_p = seg.split("-", 1)
+                        s_v, e_v = parse_timestamp(s_p), parse_timestamp(e_p)
+                        if s_v is not None and e_v is not None and e_v > s_v:
+                            dur_str = format_duration(e_v - s_v)
+                    except Exception:
+                        pass
+                if not dur_str and isinstance(info, dict):
+                    tot_dur = info.get("duration")
+                    if tot_dur and tot_dur > 0:
+                        dur_str = format_duration(tot_dur)
+                if not dur_str and fpath and os.path.isfile(fpath):
+                    disk_sec = get_media_duration_seconds(fpath)
+                    if disk_sec and disk_sec > 0:
+                        dur_str = format_duration(disk_sec)
+
+                _, best_thumb = extract_better_metadata(info if isinstance(info, dict) else {}, title)
+                if not best_thumb and isinstance(info, dict):
+                    best_thumb = info.get("thumbnail") or ""
+                save_history_entry(title, link, job["mode"], sz_str, job.get("quality", "—"), job.get("file_type", "—"), file_path=fpath, thumbnail=best_thumb, segment=seg, duration=dur_str)
+                job["fpath"] = fpath
             
             app.after(0, _increment_session_counter)
             app.after(0, lambda: set_status(f"✔ Completed: {job['hint']}", COL_SUCCESS, job["tab"]))
@@ -2088,7 +1739,21 @@ class JobQueue:
             
         except Exception as e:
             err_str = str(e)
-            if "PROCESS_CANCELLED" in err_str:
+            is_cancel = ("PROCESS_CANCELLED" in err_str) or (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set()
+            if is_cancel:
+                # Clean up any leftover .part files for this cancelled job
+                try:
+                    tgt_dir = job.get("target_dir") or (AUD_DIR if "Audio" in job.get("mode", "") else VID_DIR)
+                    if os.path.isdir(tgt_dir):
+                        for f in os.listdir(tgt_dir):
+                            if f.endswith('.part'):
+                                fp = os.path.join(tgt_dir, f)
+                                if time.time() - os.path.getmtime(fp) < 180:
+                                    try: os.remove(fp)
+                                    except Exception: pass
+                except Exception:
+                    pass
+
                 if job["status"] == "Paused":
                     job["progress_text"] = "Paused."
                     job["progress_pct"] = job.get("progress_pct", 0.0)
@@ -2112,6 +1777,9 @@ class JobQueue:
                 job["progress_pct"] = 0.0
                 app.after(0, lambda m=clean_err: set_status(f"✘ Failed: {m}" if m else "✘ Failed.", COL_ERR, job["tab"]))
         finally:
+            stop_watchdog.set()
+            try: watchdog_thread.join(timeout=0.3)
+            except Exception: pass
             with self._lock:
                 self.active_workers -= 1
                 if jid in self.cancel_events:
@@ -2222,31 +1890,33 @@ def execute_standard_analysis(opts, links, info_box,
         last_error  = ""
         first_info  = None
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                for i, link in enumerate(cleaned_links):
-                    if cancel_event.is_set():
-                        raise ValueError("PROCESS_CANCELLED")
-                    try:
-                        info       = ydl.extract_info(link, download=False)
-                        if i == 0 and info:
-                            first_info = info
-                        size_bytes = extract_size_from_info(info, is_audio, audio_bitrate, target_quality)
-                        total_bytes += size_bytes
-                        successful  += 1
-                        best_title, best_thumb = extract_better_metadata(info, f'Link {i+1}')
-                        title       = best_title
-                        title_str   = title
-                        if i == 0:
-                            thumb_url = best_thumb
-                        if len(title) > 65:
-                            title = title[:62] + "…"
-                        details.append(f"[{format_size(size_bytes):>12}]  {title}")
-                    except Exception as ex_inner:
-                        last_error = str(ex_inner)
-                        if any(k in last_error.lower() for k in ["empty media response", "login required", "checkpoint", "rate-limit", "rate limited", "unauthorized", "http error 401", "401", "dpapi"]):
-                            details.append(f"  [COOKIES/LOGIN REQ] Link {i+1}")
-                        else:
-                            details.append(f"  [ERROR]  Failed to fetch link {i+1}")
+            ensure_ytdlp_binary()
+            for i, link in enumerate(cleaned_links):
+                if cancel_event.is_set():
+                    raise ValueError("PROCESS_CANCELLED")
+                try:
+                    info       = run_ytdlp_json(opts, link, cancel_ev=cancel_event, global_cancel_ev=cancel_event)
+                    if i == 0 and info:
+                        first_info = info
+                    size_bytes = extract_size_from_info(info, is_audio, audio_bitrate, target_quality)
+                    total_bytes += size_bytes
+                    successful  += 1
+                    best_title, best_thumb = extract_better_metadata(info, f'Link {i+1}')
+                    title       = best_title
+                    title_str   = title
+                    if i == 0:
+                        thumb_url = best_thumb
+                    if len(title) > 65:
+                        title = title[:62] + "…"
+                    details.append(f"[{format_size(size_bytes):>12}]  {title}")
+                except ValueError:
+                    raise
+                except Exception as ex_inner:
+                    last_error = str(ex_inner)
+                    if any(k in last_error.lower() for k in ["empty media response", "login required", "checkpoint", "rate-limit", "rate limited", "unauthorized", "http error 401", "401", "dpapi"]):
+                        details.append(f"  [COOKIES/LOGIN REQ] Link {i+1}")
+                    else:
+                        details.append(f"  [ERROR]  Failed to fetch link {i+1}")
 
             if successful == 0:
                 if any(k in last_error.lower() for k in ["empty media response", "login required", "checkpoint", "rate-limit", "rate limited", "unauthorized", "http error 401", "401", "dpapi"]):
@@ -2261,26 +1931,92 @@ def execute_standard_analysis(opts, links, info_box,
                 duration = 0
                 if first_info and isinstance(first_info, dict):
                     duration = first_info.get('duration') or 0
-                _last_analyzed_meta[info_box] = {
-                    "title": title_str,
-                    "size": size_str,
-                    "total_bytes": total_bytes,
-                    "duration": duration
-                }
-                if tab == "Single Video" and 'vid_trimmer' in globals() and vid_trimmer:
-                    app.after(0, lambda d=duration, b=total_bytes: vid_trimmer.update_meta(d, b))
-                elif tab == "Single Audio" and 'aud_trimmer' in globals() and aud_trimmer:
-                    app.after(0, lambda d=duration, b=total_bytes: aud_trimmer.update_meta(d, b))
 
-                if len(cleaned_links) == 1:
-                    result_text = f"Title:  {title_str}\nSize:   {size_str}"
-                else:
-                    header      = f"Total: {size_str}   ({successful}/{len(cleaned_links)} ok)\n{'─'*52}\n"
-                    result_text = header + "\n".join(details)
+                def _finish_analysis(dur=duration, b=total_bytes, t_str=title_str, full_sz=size_str, f_info=first_info, details_list=details, n_links=len(cleaned_links), n_succ=successful, t_url=thumb_url):
+                    trimmer = None
+                    if tab == "Single Video" and 'vid_trimmer' in globals() and vid_trimmer:
+                        trimmer = vid_trimmer
+                    elif tab == "Single Audio" and 'aud_trimmer' in globals() and aud_trimmer:
+                        trimmer = aud_trimmer
 
-                app.after(0, lambda: update_info_box(info_box, result_text, COL_ACCENT))
-                if thumb_label and thumb_url:
-                    show_thumbnail(thumb_url, thumb_label)
+                    clip_info = None
+                    if trimmer:
+                        trimmer.update_meta(dur, b)
+                        st, et, is_t, c_sz = trimmer.get_range()
+                        if is_t and c_sz:
+                            clip_info = (st, et, c_sz)
+
+                    # Subtitle availability check
+                    sub_warning = ""
+                    sub_choice = None
+                    if tab == "Single Video" and 'vid_s_var' in globals():
+                        sub_choice = vid_s_var.get()
+                    elif tab == "Batch Video" and 'bvid_s_var' in globals():
+                        sub_choice = bvid_s_var.get()
+                        
+                    if sub_choice and sub_choice not in ("None", "[MKV Required]", "MKV Only") and f_info and isinstance(f_info, dict):
+                        manual_subs = f_info.get("subtitles") or {}
+                        auto_subs = f_info.get("automatic_captions") or {}
+                        lang_codes = SUBTITLE_LANG_MAP.get(sub_choice, [])
+                        found_sub = False
+                        if "all" in lang_codes:
+                            found_sub = bool(manual_subs or auto_subs)
+                        else:
+                            for lc in lang_codes:
+                                if any(lc.lower() == k.lower() or k.lower().startswith(lc.lower() + "-") for k in manual_subs.keys()):
+                                    found_sub = True; break
+                                if any(lc.lower() == k.lower() or k.lower().startswith(lc.lower() + "-") for k in auto_subs.keys()):
+                                    found_sub = True; break
+                        if not found_sub:
+                            if not manual_subs and not auto_subs:
+                                sub_warning = f"\n⚠ Subtitles: No captions exist for this video on source."
+                            else:
+                                sub_warning = f"\n⚠ Subtitles: {sub_choice} is not available for this video."
+
+                    # Quality fallback notice
+                    qual_note = ""
+                    if not is_audio and target_quality in QUALITY_HEIGHT_MAP and f_info and isinstance(f_info, dict):
+                        req_h = QUALITY_HEIGHT_MAP[target_quality]
+                        max_h = max((f.get('height') or 0 for f in (f_info.get('formats') or []) if f.get('vcodec') not in (None, 'none')), default=0)
+                        if max_h > 0 and max_h < req_h:
+                            qual_note = f"\nℹ {target_quality} not available — max source quality is {max_h}p."
+
+                    if n_links == 1:
+                        if clip_info:
+                            st, et, c_sz = clip_info
+                            result_text = f"Title:  {t_str}\nSize:   {c_sz} (Clip: {st}→{et})  •  Full: {full_sz}{qual_note}{sub_warning}"
+                            _last_analyzed_meta[info_box] = {
+                                "title": t_str,
+                                "size": c_sz,
+                                "total_bytes": b,
+                                "duration": dur
+                            }
+                        else:
+                            result_text = f"Title:  {t_str}\nSize:   {full_sz}{qual_note}{sub_warning}"
+                            _last_analyzed_meta[info_box] = {
+                                "title": t_str,
+                                "size": full_sz,
+                                "total_bytes": b,
+                                "duration": dur
+                            }
+                    else:
+                        header = f"Total: {full_sz}   ({n_succ}/{n_links} ok)\n{'─'*52}\n"
+                        result_text = header + "\n".join(details_list) + qual_note + sub_warning
+                        _last_analyzed_meta[info_box] = {
+                            "title": t_str,
+                            "size": full_sz,
+                            "total_bytes": b,
+                            "duration": dur
+                        }
+
+                    update_info_box(info_box, result_text, COL_ACCENT)
+                    if stale_banner and (sub_warning or qual_note):
+                        banner_msg = "  •  ".join(x.strip() for x in (sub_warning, qual_note) if x.strip())
+                        stale_banner.configure(text=banner_msg, text_color=COL_WARN)
+                    if thumb_label and t_url:
+                        show_thumbnail(t_url, thumb_label)
+
+                app.after(0, _finish_analysis)
 
         except Exception as e:
             err_str = str(e)
@@ -2303,6 +2039,8 @@ def execute_standard_analysis(opts, links, info_box,
 # ==========================================
 #  PLAYLIST ANALYZER
 # ==========================================
+_playlist_gen = {}
+
 def analyze_playlist(opts, link, scroll_frame, checkbox_state_list,
                      dynamic_label, stale_banner,
                      is_audio=False, audio_bitrate=None, target_quality=None, tab=None,
@@ -2313,6 +2051,9 @@ def analyze_playlist(opts, link, scroll_frame, checkbox_state_list,
         return
 
     cancel_event.clear()
+    sf_id = id(scroll_frame)
+    my_gen = _playlist_gen.get(sf_id, 0) + 1
+    _playlist_gen[sf_id] = my_gen
     
     previously_selected = [idx for idx, var, _, _ in checkbox_state_list if var.get() == 1]
     had_previous = len(checkbox_state_list) > 0
@@ -2335,44 +2076,71 @@ def analyze_playlist(opts, link, scroll_frame, checkbox_state_list,
         valid_count = 0
 
         try:
-            with yt_dlp.YoutubeDL(local_opts) as ydl:
-                info = ydl.extract_info(cleaned_link, download=False)
+            ensure_ytdlp_binary()
+            info = run_ytdlp_json(local_opts, cleaned_link, cancel_ev=cancel_event, global_cancel_ev=cancel_event)
 
-                if 'entries' not in info:
-                    app.after(0, lambda: set_status(
-                        "✘  Link is not a valid playlist.", COL_ERR, tab))
+            if _playlist_gen.get(sf_id) != my_gen:
+                return
+
+            if 'entries' not in info:
+                app.after(0, lambda: set_status(
+                    "✘  Link is not a valid playlist.", COL_ERR, tab))
+                return
+
+            def _clear_before_populate():
+                if _playlist_gen.get(sf_id) != my_gen:
                     return
+                for w in scroll_frame.winfo_children():
+                    w.destroy()
+                checkbox_state_list.clear()
+            app.after(0, _clear_before_populate)
 
-                entries = list(info['entries'])
-                first_thumb_shown = False
-                for i, entry in enumerate(entries):
-                    if cancel_event.is_set():
-                        raise ValueError("PROCESS_CANCELLED")
-                    if not entry:
-                        continue
-                    if not first_thumb_shown and thumb_label:
-                        _, best_thumb = extract_better_metadata(entry)
-                        thumb_url = best_thumb or info.get('thumbnail')
-                        if thumb_url:
-                            show_thumbnail(thumb_url, thumb_label)
-                        first_thumb_shown = True
-                    title, _ = extract_better_metadata(entry, f"Video {i+1}")
-                    size_bytes = extract_size_from_info(entry, is_audio, audio_bitrate, target_quality)
-                    valid_count += 1
-                    idx          = i + 1
-                    # Live counter update in status bar while entries load
-                    app.after(0, lambda n=valid_count: set_status(
-                        f"{'🎵' if is_audio else '🎬'}  Loading… {n} entries fetched so far",
-                        COL_ACCENT, tab))
-                    display_text = f"  {idx:>3}.  [{format_size(size_bytes):>10}]   {title}"
+            entries = list(info['entries'])
+            first_thumb_shown = False
+            for i, entry in enumerate(entries):
+                if cancel_event.is_set() or _playlist_gen.get(sf_id) != my_gen:
+                    raise ValueError("PROCESS_CANCELLED")
+                if not entry:
+                    continue
+                if not first_thumb_shown and thumb_label:
+                    _, best_thumb = extract_better_metadata(entry)
+                    thumb_url = best_thumb or info.get('thumbnail')
+                    if thumb_url:
+                        show_thumbnail(thumb_url, thumb_label)
+                    first_thumb_shown = True
+                title, _ = extract_better_metadata(entry, f"Video {i+1}")
+                size_bytes = extract_size_from_info(entry, is_audio, audio_bitrate, target_quality)
+                is_est = False
+                if not size_bytes:
+                    dur_s = entry.get('duration') or 0
+                    if dur_s > 0:
+                        is_est = True
+                        if is_audio:
+                            kbps = audio_bitrate or 192
+                        else:
+                            q_kbps = {
+                                "Max 8K (4320p)": 20000, "Max 4K (2160p)": 10000,
+                                "Max 1440p": 6000, "Max 1080p": 3200,
+                                "Max 720p": 1600, "Max 480p": 850, "Max 360p": 450,
+                            }.get(target_quality, 3000)
+                            kbps = q_kbps
+                        size_bytes = int(dur_s * kbps * 125)
+                valid_count += 1
+                idx          = i + 1
+                # Live counter update in status bar while entries load
+                app.after(0, lambda n=valid_count: set_status(
+                    f"{'🎵' if is_audio else '🎬'}  Loading… {n} entries fetched so far",
+                    COL_ACCENT, tab))
+                sz_disp = f"~{format_size(size_bytes)}" if (is_est and size_bytes > 0) else format_size(size_bytes)
+                display_text = f"  {idx:>3}.  [{sz_disp:>10}]   {title}"
+                
+                default_check = 1
+                if had_previous and idx not in previously_selected:
+                    default_check = 0
                     
-                    default_check = 1
-                    if had_previous and idx not in previously_selected:
-                        default_check = 0
-                        
-                    app.after(0, create_checkbox_ui,
-                              scroll_frame, checkbox_state_list, idx,
-                              display_text, size_bytes, dynamic_label, default_check)
+                app.after(0, create_checkbox_ui,
+                          scroll_frame, checkbox_state_list, idx,
+                          display_text, size_bytes, dynamic_label, default_check)
 
             app.after(150, lambda: update_dynamic_size(checkbox_state_list, dynamic_label))
             done_msg = f"✔  Fetched {valid_count} items — select and click Download."
@@ -2456,27 +2224,46 @@ def act_update_cli():
 
     def worker():
         try:
-            with yt_dlp.YoutubeDL({'quiet': True, 'nocolor': True}) as ydl:
-                result = yt_dlp.update.Updater(ydl).update()
-            msg = ("✔  yt-dlp updated! Restart to apply." if result
-                   else "✔  yt-dlp is already up to date.")
-            app.after(0, lambda: set_status(msg, COL_SUCCESS, "Settings"))
-        except Exception:
-            try:
-                flags  = 0x08000000 if os.name == 'nt' else 0
-                result = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
-                    capture_output=True, text=True, creationflags=flags)
-                out = (result.stdout + result.stderr).lower()
-                msg = ("✔  yt-dlp updated via pip. Restart to apply."
-                       if "successfully installed" in out else
-                       "✔  yt-dlp is already up to date."
-                       if "already satisfied" in out else
-                       "⚠  Update ran — check console if issues persist.")
-                col = COL_SUCCESS if "✔" in msg else COL_WARN
-                app.after(0, lambda: set_status(msg, col, "Settings"))
-            except Exception as e2:
-                app.after(0, lambda: set_status(f"✘  Update failed: {e2}", COL_ERR, "Settings"))
+            app.after(0, lambda: set_status("Preparing standalone yt-dlp binary…", COL_ACCENT, "Settings"))
+            bin_path = ensure_ytdlp_binary()
+
+            app.after(0, lambda: set_status("Running yt-dlp -U (checking GitHub releases)…", COL_ACCENT, "Settings"))
+            flags = 0x08000000 if os.name == 'nt' else 0
+            res = subprocess.run(
+                [bin_path, "-U"],
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=60, creationflags=flags
+            )
+            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            low = combined.lower()
+
+            if res.returncode == 0:
+                if "is up to date" in low:
+                    ver_res = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=5, creationflags=flags)
+                    ver = ver_res.stdout.strip() if ver_res.returncode == 0 else ""
+                    msg = f"✔  yt-dlp is already up to date ({ver})." if ver else "✔  yt-dlp is already up to date."
+                elif "updated yt-dlp to" in low or "updating to" in low:
+                    ver_res = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=5, creationflags=flags)
+                    ver = ver_res.stdout.strip() if ver_res.returncode == 0 else ""
+                    msg = f"✔  yt-dlp updated to {ver}!" if ver else "✔  yt-dlp updated successfully!"
+                else:
+                    msg = "✔  yt-dlp update check complete."
+                app.after(0, lambda m=msg: set_status(m, COL_SUCCESS, "Settings"))
+                return
+
+            # Fallback: direct GitHub binary download if -U failed
+            app.after(0, lambda: set_status("Self-update failed — downloading latest yt-dlp from GitHub…", COL_WARN, "Settings"))
+            download_ytdlp_release(bin_path, timeout=60)
+            ver_res = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=5, creationflags=flags)
+            ver = ver_res.stdout.strip() if ver_res.returncode == 0 else ""
+            msg = f"✔  yt-dlp updated to {ver}!" if ver else "✔  yt-dlp updated from GitHub!"
+            app.after(0, lambda m=msg: set_status(m, COL_SUCCESS, "Settings"))
+
+        except Exception as e:
+            err_s = str(e).strip()
+            if len(err_s) > 90:
+                err_s = err_s[:87] + "..."
+            app.after(0, lambda m=err_s: set_status(f"✘  yt-dlp update failed: {m}", COL_ERR, "Settings"))
         finally:
             app.after(0, lambda: toggle_ui("normal"))
 
@@ -3036,25 +2823,15 @@ def create_vid_options(parent):
     def _on_fmt_change(*args):
         chosen = fmt_var.get()
         if chosen == "mp4":
-            s_var.set("None")
+            s_var.set("MKV Only")
             s_menu.configure(state="disabled")
         else:
+            if s_var.get() == "MKV Only":
+                s_var.set("None")
             s_menu.configure(state="normal")
 
     fmt_var.trace_add("write", _on_fmt_change)
     _on_fmt_change()
-
-    # Row 2: Volume Boost | Silence Trimmer
-    row2 = ctk.CTkFrame(frame, fg_color="transparent")
-    row2.pack(fill="x", padx=12, pady=(2, 6))
-
-    ctk.CTkLabel(row2, text="🔊 Boost:", font=LABEL_FONT).pack(side="left", padx=(0, 4))
-    ctk.CTkOptionMenu(
-        row2, variable=vol_boost_var, width=120,
-        values=["Normal (0 dB)", "+3 dB (Gentle)", "+6 dB (Medium)", "+9 dB (Strong)", "+12 dB (Max)"]
-    ).pack(side="left", padx=(0, 10))
-
-    ctk.CTkCheckBox(row2, text="✂ Trim Silence", variable=silence_trim_var, font=("Segoe UI", 11)).pack(side="left")
 
     return q_var, s_var, fmt_var, vol_boost_var, silence_trim_var
 
@@ -3096,7 +2873,7 @@ def create_aud_options(parent):
 
     # Row 1: Quality | Format
     row1 = ctk.CTkFrame(frame, fg_color="transparent")
-    row1.pack(fill="x", padx=12, pady=(3, 2))
+    row1.pack(fill="x", padx=12, pady=(3, 8))
 
     ctk.CTkLabel(row1, text="Quality:", font=LABEL_FONT).pack(side="left", padx=(0, 4))
     ctk.CTkOptionMenu(row1, variable=q_var, width=175,
@@ -3105,18 +2882,6 @@ def create_aud_options(parent):
     ctk.CTkLabel(row1, text="Format:", font=LABEL_FONT).pack(side="left", padx=(0, 4))
     ctk.CTkOptionMenu(row1, variable=fmt_var, width=75,
                       values=["mp3", "flac", "wav", "m4a"]).pack(side="left", padx=(0, 10))
-
-    # Row 2: Volume Boost | Silence Trimmer
-    row2 = ctk.CTkFrame(frame, fg_color="transparent")
-    row2.pack(fill="x", padx=12, pady=(2, 6))
-
-    ctk.CTkLabel(row2, text="🔊 Boost:", font=LABEL_FONT).pack(side="left", padx=(0, 4))
-    ctk.CTkOptionMenu(
-        row2, variable=vol_boost_var, width=120,
-        values=["Normal (0 dB)", "+3 dB (Gentle)", "+6 dB (Medium)", "+9 dB (Strong)", "+12 dB (Max)"]
-    ).pack(side="left", padx=(0, 10))
-
-    ctk.CTkCheckBox(row2, text="✂ Trim Silence", variable=silence_trim_var, font=("Segoe UI", 11)).pack(side="left")
 
     return q_var, fmt_var, vol_boost_var, silence_trim_var
 
@@ -3340,10 +3105,14 @@ def create_trimmer_card(parent, media_type="Video", info_box_ref=None):
                     start_var.set("00:00")
                 
                 # Preserve custom user end if set
-                if user_e is not None and user_e > 0.0 and (old_dur == 0 or abs(user_e - old_dur) > 0.5) and user_e < dur:
-                    e_clamped = min(user_e, dur)
-                    end_slider.set(e_clamped)
-                    end_var.set(format_duration(e_clamped))
+                if user_e is not None and user_e > 0.0:
+                    if old_dur > 0 and abs(user_e - old_dur) <= 0.5:
+                        end_slider.set(dur)
+                        end_var.set(format_duration(dur))
+                    else:
+                        e_clamped = min(user_e, dur)
+                        end_slider.set(e_clamped)
+                        end_var.set(format_duration(e_clamped))
                 else:
                     end_slider.set(dur)
                     end_var.set(format_duration(dur))
@@ -3475,6 +3244,8 @@ btn_queue.pack(side="right")
 #  MAIN TAB VIEW — packed AFTER footer
 # ==========================================
 tabview = ctk.CTkTabview(app, width=920, anchor="nw",
+                          fg_color=COL_DARK,
+                          segmented_button_fg_color=COL_PANEL,
                           command=on_tab_change)
 tabview.pack(fill="both", expand=True, pady=(6, 0), padx=10)
 tabview._segmented_button.configure(
@@ -3787,17 +3558,21 @@ ctk.CTkButton(pvid_tools_row, text="Apply", width=65, height=28, font=BTN_SUB,
               fg_color=COL_CHECK, hover_color=COL_CHECKH,
               command=_apply_pvid_range).pack(side="left")
 
-# ── Spacious Playlist Items Checklist ──
-pvid_checkboxes = []
-pvid_scroll = ctk.CTkScrollableFrame(t5_scroll_main, fg_color=COL_DARK, height=280)
-pvid_scroll.pack(fill="both", expand=True, padx=20, pady=(4, 6))
-
+# ── Estimated Total Summary (pinned at top above list) ──
 pvid_summary = ctk.CTkFrame(t5_scroll_main, fg_color=COL_DARK, corner_radius=8)
 pvid_summary.pack(fill="x", padx=20, pady=(4, 4))
+reg_widget(pvid_summary, "dark_containers")
 pvid_dynamic_lbl = ctk.CTkLabel(pvid_summary,
     text="Selected: 0 / 0   |   Est. total size: —",
     text_color=COL_ACCENT, font=("Segoe UI", 14, "bold"), anchor="center")
 pvid_dynamic_lbl.pack(fill="x", padx=16, pady=8)
+reg_widget(pvid_dynamic_lbl, "accent_labels")
+
+# ── Spacious Playlist Items Checklist ──
+pvid_checkboxes = []
+pvid_scroll = ctk.CTkScrollableFrame(t5_scroll_main, fg_color=COL_DARK, height=280)
+pvid_scroll.pack(fill="both", expand=True, padx=20, pady=(4, 6))
+reg_widget(pvid_scroll, "dark_containers")
 
 btn_dl_pvid, btn_q_pvid = make_playlist_dl_btn_group(t5_scroll_main, "⬇  Download Selected", act_pvid_dl, lambda: act_pvid_dl(start_paused=True))
 pvid_info_box = make_info_box(t5_scroll_main, height=1)
@@ -3868,17 +3643,21 @@ ctk.CTkButton(paud_tools_row, text="Apply", width=65, height=28, font=BTN_SUB,
               fg_color=COL_CHECK, hover_color=COL_CHECKH,
               command=_apply_paud_range).pack(side="left")
 
-# ── Spacious Playlist Items Checklist ──
-paud_checkboxes = []
-paud_scroll = ctk.CTkScrollableFrame(t6_scroll_main, fg_color=COL_DARK, height=280)
-paud_scroll.pack(fill="both", expand=True, padx=20, pady=(4, 6))
-
+# ── Estimated Total Summary (pinned at top above list) ──
 paud_summary = ctk.CTkFrame(t6_scroll_main, fg_color=COL_DARK, corner_radius=8)
 paud_summary.pack(fill="x", padx=20, pady=(4, 4))
+reg_widget(paud_summary, "dark_containers")
 paud_dynamic_lbl = ctk.CTkLabel(paud_summary,
     text="Selected: 0 / 0   |   Est. total size: —",
     text_color=COL_ACCENT, font=("Segoe UI", 14, "bold"), anchor="center")
 paud_dynamic_lbl.pack(fill="x", padx=16, pady=8)
+reg_widget(paud_dynamic_lbl, "accent_labels")
+
+# ── Spacious Playlist Items Checklist ──
+paud_checkboxes = []
+paud_scroll = ctk.CTkScrollableFrame(t6_scroll_main, fg_color=COL_DARK, height=280)
+paud_scroll.pack(fill="both", expand=True, padx=20, pady=(4, 6))
+reg_widget(paud_scroll, "dark_containers")
 
 btn_dl_paud, btn_q_paud = make_playlist_dl_btn_group(t6_scroll_main, "⬇  Download Selected", act_paud_dl, lambda: act_paud_dl(start_paused=True))
 paud_info_box = make_info_box(t6_scroll_main, height=1)
