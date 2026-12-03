@@ -130,6 +130,10 @@ def build_ytdlp_cmd(opts, url=None, extra_args=None):
     if opts.get('format'):
         cmd.extend(['-f', str(opts['format'])])
 
+    if opts.get('format_sort'):
+        sort = opts['format_sort']
+        cmd.extend(['-S', ','.join(sort) if isinstance(sort, (list, tuple)) else str(sort)])
+
     ffmpeg_loc = opts.get('ffmpeg_location') or FFMPEG_DIR
     if ffmpeg_loc and os.path.exists(ffmpeg_loc):
         cmd.extend(['--ffmpeg-location', str(ffmpeg_loc)])

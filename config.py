@@ -3,7 +3,7 @@ import re
 import sys
 import shutil
 
-APP_VERSION = "2.2"
+APP_VERSION = "3.1"
 APP_AUTHOR  = "Hedra Aleshaa"
 
 def get_ffmpeg_path():

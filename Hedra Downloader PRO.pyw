@@ -865,10 +865,21 @@ def get_video_opts(q_var, sub_var, fmt_var, target_dir,
         
         if is_clip:
             opts['download_sections'] = f"*{s_sec or 0.0}-{e_sec if e_sec is not None else 'inf'}"
-            opts['force_keyframes_at_cuts'] = False
-        
+            # Mid-video clips start on a keyframe-aligned HLS segment, which can
+            # leave several seconds of video pre-roll before the audio starts.
+            # Re-encode at the cut points to make the clip start exactly where
+            # requested. Clips starting at 0 need no seek, so keep them untouched
+            # (faster and no re-encode).
+            opts['force_keyframes_at_cuts'] = bool(s_sec and s_sec > 0.01)
+            # yt-dlp routes --download-sections through the ffmpeg downloader, which
+            # issues one open-ended googlevideo request that stalls/throttles on
+            # mid-video clips. Prefer HLS (m3u8) formats instead: they use bounded
+            # segment requests, so clips start immediately.
+            target_res = QUALITY_HEIGHT_MAP.get(q_name) or 4320
+            opts['format_sort'] = [f'res:{target_res}', 'proto:m3u8', 'vcodec:avc1']
+
         postprocessors = []
-        
+
         sub_choice = sub_var.get() if sub_var else "None"
         if sub_choice not in ("None", "[MKV Required]", "MKV Only"):
             lang_codes = SUBTITLE_LANG_MAP.get(sub_choice, ["en"])
@@ -887,18 +898,26 @@ def get_video_opts(q_var, sub_var, fmt_var, target_dir,
             elif "Embed + .srt" in sub_mode:
                 opts['subtitlesformat'] = 'srt'
                 postprocessors.append({'key': 'FFmpegSubtitlesConvertor', 'format': 'srt'})
-                postprocessors.append({'key': 'FFmpegEmbedSubtitle', 'already_have_subtitle': True})
+                # For clips the app embeds the subtitles itself after rebasing
+                # their timestamps to the clip start (see _finalize_clip).
+                if not is_clip:
+                    postprocessors.append({'key': 'FFmpegEmbedSubtitle', 'already_have_subtitle': True})
                 if fmt_choice == "mkv":
                     opts['merge_output_format'] = 'mkv'
                 elif fmt_choice == "mp4":
                     opts['merge_output_format'] = 'mp4'
             else:  # "Embed in Video"
                 postprocessors.append({'key': 'FFmpegSubtitlesConvertor', 'format': 'srt'})
-                postprocessors.append({'key': 'FFmpegEmbedSubtitle', 'already_have_subtitle': False})
+                if not is_clip:
+                    postprocessors.append({'key': 'FFmpegEmbedSubtitle', 'already_have_subtitle': False})
                 if fmt_choice == "mkv":
                     opts['merge_output_format'] = 'mkv'
                 elif fmt_choice == "mp4":
                     opts['merge_output_format'] = 'mp4'
+            if is_clip:
+                # Clip subtitles are embedded by the app (MKV only), so ensure the
+                # merged container is MKV even when Format is "Default".
+                opts['merge_output_format'] = 'mkv'
         elif fmt_choice != "Default":
             opts['merge_output_format'] = fmt_choice
             
@@ -950,7 +969,10 @@ def get_audio_opts(q_var, fmt_var, target_dir,
         if is_clip:
             opts['download_sections'] = f"*{s_sec or 0.0}-{e_sec if e_sec is not None else 'inf'}"
             opts['force_keyframes_at_cuts'] = False
-        
+            # Same HLS workaround as video clips: avoid the ffmpeg downloader
+            # stalling on mid-video sections.
+            opts['format_sort'] = ['proto:m3u8']
+
         postprocessors = [
             {'key': 'FFmpegExtractAudio',
              'preferredcodec': fmt_choice, 'preferredquality': aq},
@@ -968,6 +990,205 @@ def get_audio_opts(q_var, fmt_var, target_dir,
         opts['postprocessors'] = postprocessors
 
     return opts
+
+# ==========================================
+#  CLIP / FILENAME HELPERS
+# ==========================================
+def _norm_name_key(text):
+    """Normalize a filename for collision checks (ignore punctuation/spacing)."""
+    return re.sub(r'[\W_]+', '', str(text).lower(), flags=re.UNICODE)
+
+
+def _safe_literal_name(text):
+    """Make a title safe to use as a literal yt-dlp output template."""
+    table = {'<': '＜', '>': '＞', ':': '：', '"': '＂', '/': '／',
+             '\\': '＼', '|': '｜', '?': '？', '*': '＊'}
+    out = ''.join(table.get(c, c) for c in str(text))
+    out = re.sub(r'[\x00-\x1f]', '', out).strip().rstrip('. ')
+    return out.replace('%', '%%')
+
+
+def _unique_outtmpl(outtmpl, title, clip_tag=""):
+    """If the output name is already taken, return a template with ' (2)', ' (3)'...
+
+    yt-dlp silently skips an existing target (and postprocessors can then fail),
+    so re-downloading the same clip for a different subtitle language needs a
+    distinct filename.
+    """
+    if not outtmpl or not title or '%(playlist' in outtmpl:
+        return outtmpl
+    directory = os.path.dirname(outtmpl) or '.'
+    try:
+        existing = {_norm_name_key(os.path.splitext(f)[0]) for f in os.listdir(directory)}
+    except Exception:
+        return outtmpl
+    width_match = re.search(r'%\(title\)(?:\.(\d+))?s', outtmpl)
+    width = int(width_match.group(1)) if (width_match and width_match.group(1)) else 140
+    base = _safe_literal_name(str(title)[:width]) + clip_tag
+    n = 1
+    while True:
+        cand = base if n == 1 else f"{base} ({n})"
+        if _norm_name_key(cand) not in existing:
+            break
+        n += 1
+    if n == 1:
+        return outtmpl
+    return os.path.join(directory, cand + '.%(ext)s')
+
+
+_SUB_TIME_RE = re.compile(r'(\d{1,3}):(\d{2}):(\d{2})[,.](\d{1,3})')
+
+
+def _parse_sub_time(text):
+    s = str(text).strip().replace(',', '.')
+    m = _SUB_TIME_RE.search(s)
+    if m:
+        h, mi, sec, ms = m.groups()
+        return int(h) * 3600 + int(mi) * 60 + int(sec) + int(ms.ljust(3, '0')) / 1000.0
+    parts = s.split(':')
+    try:
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        if len(parts) == 1:
+            return float(parts[0])
+    except Exception:
+        pass
+    return 0.0
+
+
+def _format_sub_time(seconds, comma=True):
+    seconds = max(0.0, float(seconds))
+    total_ms = int(round(seconds * 1000))
+    h, rem = divmod(total_ms, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
+    sep = ',' if comma else '.'
+    return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
+
+
+def _shift_subtitle_file(path, offset, clip_dur):
+    """Shift an SRT/VTT file so timestamps are relative to the clip start.
+
+    yt-dlp downloads the full subtitle track for ``--download-sections`` and does
+    not rebase it, so clip subtitles would otherwise show text from the beginning
+    of the original video.
+    """
+    try:
+        raw = open(path, encoding='utf-8-sig', errors='replace').read()
+    except Exception:
+        return
+    raw = raw.replace('\r\n', '\n').replace('\r', '\n')
+    is_vtt = path.lower().endswith('.vtt')
+    cues = []
+    for block in re.split(r'\n\s*\n', raw.strip()):
+        lines = block.split('\n')
+        ti = next((i for i, ln in enumerate(lines) if '-->' in ln), None)
+        if ti is None:
+            continue
+        hm = re.match(r'\s*([0-9:.,]+)\s*-->\s*([0-9:.,]+)', lines[ti])
+        if not hm:
+            continue
+        start = _parse_sub_time(hm.group(1)) - offset
+        end = _parse_sub_time(hm.group(2)) - offset
+        if end <= 0 or start >= clip_dur:
+            continue
+        start = max(0.0, start)
+        end = min(float(clip_dur), end)
+        if end <= start:
+            continue
+        text = '\n'.join(lines[ti + 1:]).strip('\n')
+        if text.strip():
+            cues.append((start, end, text))
+    cues.sort(key=lambda c: c[0])
+    chunks = []
+    if is_vtt:
+        chunks.append('WEBVTT\n')
+    for i, (start, end, text) in enumerate(cues, 1):
+        chunks.append(f"{i}\n{_format_sub_time(start, not is_vtt)} --> "
+                      f"{_format_sub_time(end, not is_vtt)}\n{text}")
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('\n\n'.join(chunks) + ('\n' if chunks else ''))
+    except Exception:
+        pass
+
+
+def _find_clip_subs(fpath):
+    """Return sidecar subtitle files written next to the downloaded clip."""
+    directory, name = os.path.split(fpath)
+    stem = os.path.splitext(name)[0]
+    found = []
+    try:
+        for f in os.listdir(directory):
+            if f.startswith(stem + '.') and f.lower().endswith(('.srt', '.vtt')):
+                found.append(os.path.join(directory, f))
+    except Exception:
+        pass
+    return sorted(found)
+
+
+_SUB_LANG3 = {'en': 'eng', 'ar': 'ara', 'es': 'spa', 'fr': 'fra', 'de': 'deu',
+              'ja': 'jpn', 'zh': 'zho', 'pt': 'por', 'ru': 'rus', 'ko': 'kor',
+              'it': 'ita', 'tr': 'tur', 'hi': 'hin'}
+
+
+def _sub_lang_code(path, fpath):
+    stem = os.path.splitext(os.path.basename(fpath))[0]
+    name = os.path.basename(path)
+    code = os.path.splitext(name[len(stem) + 1:] if name.startswith(stem + '.') else name)[0]
+    return _SUB_LANG3.get(code.split('-')[0].lower(), code[:3].lower() or 'und')
+
+
+def _finalize_clip(fpath, start_sec, end_sec, ffmpeg_exe):
+    """Rebase subtitles to the clip, embed them, and fix container durations."""
+    clip_dur = max(0.0, float(end_sec) - float(start_sec))
+    subs = _find_clip_subs(fpath)
+    for sub in subs:
+        _shift_subtitle_file(sub, float(start_sec), clip_dur)
+    try:
+        mode = global_sub_mode_var.get() if 'global_sub_mode_var' in globals() else "Embed in Video"
+    except Exception:
+        mode = "Embed in Video"
+    embed = bool(subs) and (("Embed in Video" in mode) or ("Embed + .srt" in mode))
+    if embed and not fpath.lower().endswith('.mkv'):
+        embed = False
+    disk_sec = get_media_duration_seconds(fpath)
+    need_trim = disk_sec is None or disk_sec > clip_dur + 1.0
+    if not embed and not need_trim:
+        return
+    directory, name = os.path.split(fpath)
+    stem, ext = os.path.splitext(name)
+    tmp = os.path.join(directory, f"{stem}_final{ext}")
+    cflags = 0x08000000 if os.name == 'nt' else 0
+    cmd = [ffmpeg_exe, "-y", "-i", fpath]
+    if embed:
+        for sub in subs:
+            cmd.extend(["-i", sub])
+    cmd.extend(["-t", f"{clip_dur:.3f}", "-map", "0"])
+    if embed:
+        for i in range(len(subs)):
+            cmd.extend(["-map", f"{i + 1}:s:0"])
+    cmd.extend(["-c", "copy"])
+    if embed:
+        cmd.extend(["-c:s", "srt"])
+        for i, sub in enumerate(subs):
+            cmd.extend([f"-metadata:s:s:{i}", f"language={_sub_lang_code(sub, fpath)}"])
+        if subs:
+            cmd.extend(["-disposition:s:0", "default"])
+    cmd.extend(["-map_metadata", "0", "-map_chapters", "-1",
+                "-avoid_negative_ts", "make_zero", tmp])
+    try:
+        res = subprocess.run(cmd, capture_output=True, creationflags=cflags)
+    except Exception:
+        return
+    if res.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 1024:
+        os.replace(tmp, fpath)
+    elif os.path.isfile(tmp):
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
 
 queue_box_ref = None
 _speed_history = [0.0] * 40
@@ -1199,13 +1420,16 @@ class JobQueue:
         cancel_event.clear()
         self.queue_cancel.clear()
         cleaned_links = [normalize_media_url(l) for l in links if l and str(l).strip()]
+        hint_val = hint or (cleaned_links[0] if cleaned_links else "Download")
+        if segment and '[clip]' not in str(hint_val).lower():
+            hint_val = f"{hint_val} [Clip]"
         job = {
             "id": uuid.uuid4().hex,
             "opts": opts,
             "links": cleaned_links,
             "folder_name": folder_name,
             "mode": mode,
-            "hint": hint or (cleaned_links[0] if cleaned_links else "Download"),
+            "hint": hint_val,
             "tab": tab,
             "size": size,
             "quality": quality,
@@ -1366,7 +1590,7 @@ class JobQueue:
                     job['speed_bytes'] = 0
                     job['progress_text'] = f"{prefix}Muxing & finalizing..." if prefix else "Muxing & finalizing..."
                 else:
-                    job['progress_text'] = f"{prefix}Downloading media..." if prefix else "Downloading media..."
+                    job['progress_text'] = f"{prefix}Fetching subtitles/thumbnails..."
 
         opts_copy = dict(job["opts"])
         hooks = opts_copy.get("progress_hooks", [])
@@ -1406,6 +1630,13 @@ class JobQueue:
                             latest = max(parts, key=os.path.getmtime)
                             if time.time() - os.path.getmtime(latest) < 20:
                                 cur_b = os.path.getsize(latest)
+                                job['_part_active_ts'] = time.time()
+                                if latest != job.get('_watch_part'):
+                                    # A new stream started (e.g. video finished and
+                                    # audio is downloading): restart the percentage
+                                    # instead of clamping it to the previous 100%.
+                                    job['_watch_part'] = latest
+                                    job['progress_pct'] = 0.0
                                 now = time.time()
                                 dt = max(0.1, now - last_time)
                                 if dt >= 0.4:
@@ -1439,9 +1670,13 @@ class JobQueue:
                 "%(progress._total_bytes_estimate_str)s|%(progress.speed)s|"
                 "%(info.playlist_index)s|%(info.playlist_count)s|%(progress.filename)s"
             )
+            pp_tpl = (
+                "postprocess:HEDRA_PP|%(progress.status)s|%(progress.postprocessor)s"
+            )
             extra = [
                 '--newline', '--progress',
                 '--progress-template', prog_tpl,
+                '--progress-template', pp_tpl,
                 '--print', 'after_move:HEDRA_FILE:%(filepath)s',
                 '--print', 'after_move:HEDRA_INFO:%(title)s|%(duration)s|%(thumbnail)s',
             ]
@@ -1457,15 +1692,65 @@ class JobQueue:
             dl_fpath = ""
             dl_info = {}
             tail_lines = []
+            last_activity = [time.time()]
+            stop_heartbeat = threading.Event()
+
+            def _postprocess_heartbeat():
+                """Keep the UI honest during long silent postprocessing (embedding subs/thumbnail)."""
+                while not stop_heartbeat.wait(1.0):
+                    if proc.poll() is not None:
+                        break
+                    if time.time() - last_activity[0] > 8.0:
+                        txt = job.get("progress_text", "")
+                        if job.get("status") == "Downloading" and txt.startswith((
+                            "Finalizing", "Fetching subtitles", "Muxing", "Embedding",
+                            "Preparing subtitles", "Saving final file", "Fixing clip",
+                            "Converting audio", "Removing sponsor", "Remuxing",
+                        )):
+                            # If bytes are actively flowing, the download is not
+                            # finalizing — leave the watchdog's real progress alone.
+                            if time.time() - job.get("_part_active_ts", 0) < 5:
+                                continue
+                            if opts_copy.get('force_keyframes_at_cuts'):
+                                job["progress_text"] = "Finalizing clip (exact cut + embedding)..."
+                            else:
+                                job["progress_text"] = "Finalizing (embedding subtitles/thumbnail)..."
+                            # Never force the percentage here: doing so made a clip
+                            # that was still downloading jump to 99%.
+
+            hb_thread = threading.Thread(target=_postprocess_heartbeat, daemon=True)
+            hb_thread.start()
 
             try:
                 for raw_line in proc.stdout:
+                    last_activity[0] = time.time()
                     if (job_cancel and job_cancel.is_set()) or cancel_event.is_set() or self.queue_cancel.is_set():
                         _terminate_proc_tree(proc)
                         raise ValueError("PROCESS_CANCELLED")
 
                     line = raw_line.rstrip('\r\n')
                     if not line:
+                        continue
+
+                    if line.startswith("HEDRA_PP|"):
+                        parts = line.split("|", 2)
+                        if len(parts) >= 3:
+                            pp_name = parts[2].strip()
+                            pp_labels = {
+                                'SubtitlesConvertor': 'Preparing subtitles',
+                                'Merger':             'Muxing audio & video',
+                                'EmbedSubtitle':      'Embedding subtitles',
+                                'Metadata':           'Embedding metadata',
+                                'EmbedThumbnail':     'Embedding thumbnail',
+                                'MoveFiles':          'Saving final file',
+                                'SponsorBlock':       'Removing sponsor segments',
+                                'ExtractAudio':       'Converting audio',
+                                'VideoRemuxer':       'Remuxing video',
+                                'VideoConvertor':     'Converting video',
+                            }
+                            label = pp_labels.get(pp_name, pp_name or 'Finalizing')
+                            job["progress_text"] = f"{label}..."
+                            job["progress_pct"] = max(job.get("progress_pct", 0.0), 0.99)
                         continue
 
                     if line.startswith("HEDRA_PROG|"):
@@ -1519,6 +1804,7 @@ class JobQueue:
                     raise RuntimeError(err_msg)
                 return dl_fpath, dl_info
             finally:
+                stop_heartbeat.set()
                 with _ACTIVE_PROCS_LOCK:
                     _ACTIVE_YTDLP_PROCS.discard(proc)
 
@@ -1529,6 +1815,9 @@ class JobQueue:
                 
                 t_hint = job["hint"] or link
                 expected_fpath = ""
+                base_outtmpl = (job.get("opts") or {}).get("outtmpl") or opts_copy.get("outtmpl", "")
+                if base_outtmpl:
+                    opts_copy["outtmpl"] = base_outtmpl
                 pre_info = None
                 try:
                     pre_info = run_ytdlp_json(opts_copy, link, cancel_ev=job_cancel, global_cancel_ev=cancel_event)
@@ -1536,6 +1825,21 @@ class JobQueue:
                         t_hint, _ = extract_better_metadata(pre_info, t_hint)
                 except ValueError:
                     raise
+                except Exception:
+                    pass
+
+                # If a file with this name is already in the folder (for example
+                # the same clip downloaded earlier with another subtitle language),
+                # give this download a " (2)", " (3)"... suffix instead of letting
+                # yt-dlp skip it or fail on the existing target.
+                try:
+                    title_for_name = pre_info.get("title") if isinstance(pre_info, dict) else None
+                    if not title_for_name:
+                        title_for_name = str(job.get("hint", "")).replace(" [Clip]", "")
+                    if base_outtmpl and title_for_name:
+                        opts_copy["outtmpl"] = _unique_outtmpl(
+                            base_outtmpl, title_for_name,
+                            " [Clip]" if job.get("segment") else "")
                 except Exception:
                     pass
 
@@ -1647,48 +1951,58 @@ class JobQueue:
                             if time.time() - os.path.getmtime(latest) < 180 and os.path.getsize(latest) > 1024:
                                 fpath = latest
 
-                # Clean up leftover subtitle & thumbnail sidecar files when embedding
+                # ── Clip finalization ─────────────────────────────────────────
+                # 1) Rebase subtitle timestamps to the clip start (yt-dlp keeps
+                #    the full-source timestamps for --download-sections).
+                # 2) Embed the rebased subtitles (MKV only).
+                # 3) Trim container/per-track durations inherited from the source.
+                seg = job.get("segment") or ""
+                if seg and "-" in seg and fpath and os.path.isfile(fpath) and os.path.getsize(fpath) > 1024:
+                    try:
+                        s_p, e_p = seg.split("-", 1)
+                        s_v, e_v = parse_timestamp(s_p), parse_timestamp(e_p)
+                        if s_v is not None and e_v is not None and e_v > s_v:
+                            job["progress_text"] = "Fixing subtitles & duration..."
+                            ffmpeg_exe = (os.path.join(FFMPEG_DIR, "ffmpeg.exe")
+                                          if FFMPEG_DIR and os.path.isfile(os.path.join(FFMPEG_DIR, "ffmpeg.exe"))
+                                          else "ffmpeg")
+                            _finalize_clip(fpath, s_v, e_v, ffmpeg_exe)
+                            job["progress_text"] = "Finalizing..."
+                    except Exception:
+                        pass
+
+                # Clean up leftover sidecar files. Embedded subtitles now live in
+                # the MKV; separate / "Embed + .srt" modes intentionally keep .srt.
                 try:
                     sub_m = global_sub_mode_var.get() if 'global_sub_mode_var' in globals() else "Embed in Video"
-                    if fpath and os.path.isfile(fpath):
+                    if fpath and os.path.isfile(fpath) and os.path.getsize(fpath) > 1024:
                         fdir, fname = os.path.split(fpath)
                         fbase, _ = os.path.splitext(fname)
                         for side_f in os.listdir(fdir):
                             if side_f.startswith(fbase + "."):
                                 low_sf = side_f.lower()
-                                if ("Embed in Video" in sub_m and low_sf.endswith(('.srt', '.vtt', '.ass', '.lrc'))) or low_sf.endswith(('.jpg', '.jpeg', '.png', '.webp')):
+                                drop_subs = ("Embed in Video" in sub_m and
+                                             low_sf.endswith(('.srt', '.vtt', '.ass', '.lrc')))
+                                if drop_subs or low_sf.endswith(('.jpg', '.jpeg', '.png', '.webp')):
                                     try:
                                         os.remove(os.path.join(fdir, side_f))
                                     except Exception:
                                         pass
                 except Exception:
                     pass
-                    
-                # Fix clip container duration header if muxing inherited original full duration
-                seg = job.get("segment") or ""
-                if seg and "-" in seg and fpath and os.path.isfile(fpath):
-                    try:
-                        s_p, e_p = seg.split("-", 1)
-                        s_v, e_v = parse_timestamp(s_p), parse_timestamp(e_p)
-                        if s_v is not None and e_v is not None and e_v > s_v:
-                            clip_dur = e_v - s_v
-                            disk_sec = get_media_duration_seconds(fpath)
-                            if disk_sec and disk_sec > clip_dur + 5.0:
-                                ffmpeg_exe = os.path.join(FFMPEG_DIR, "ffmpeg.exe") if os.path.isdir(FFMPEG_DIR) and os.path.isfile(os.path.join(FFMPEG_DIR, "ffmpeg.exe")) else "ffmpeg"
-                                fdir, fname = os.path.split(fpath)
-                                fbase, fext = os.path.splitext(fname)
-                                tmp_fix = os.path.join(fdir, f"{fbase}_durfix{fext}")
-                                cflags = 0x08000000 if os.name == 'nt' else 0
-                                fix_res = subprocess.run(
-                                    [ffmpeg_exe, "-y", "-i", fpath, "-t", f"{clip_dur:.3f}", "-c", "copy", "-map", "0", "-avoid_negative_ts", "make_zero", tmp_fix],
-                                    capture_output=True, creationflags=cflags
-                                )
-                                if fix_res.returncode == 0 and os.path.isfile(tmp_fix) and os.path.getsize(tmp_fix) > 1024:
-                                    os.replace(tmp_fix, fpath)
-                                elif os.path.isfile(tmp_fix):
-                                    os.remove(tmp_fix)
-                    except Exception:
-                        pass
+
+                # Never report success without an actual media file. This catches
+                # the case where sidecars (.srt/.webp) were written but the video
+                # download silently failed, which previously looked "stuck".
+                if "Audio" in job.get("mode", ""):
+                    valid_exts = ('.mp3', '.m4a', '.wav', '.opus', '.flac', '.aac', '.ogg', '.wma')
+                else:
+                    valid_exts = ('.mp4', '.mkv', '.webm', '.avi', '.mov', '.flv', '.ts', '.m4v')
+                if not (fpath and os.path.isfile(fpath)
+                        and os.path.getsize(fpath) > 1024
+                        and fpath.lower().endswith(valid_exts)):
+                    raise RuntimeError("Download finished but the media file is missing. "
+                                       "Nothing was saved — please try again.")
 
                 # Determine true physical file size on disk
                 if fpath and os.path.isfile(fpath):
@@ -2408,6 +2722,15 @@ def get_history_thumbnail(item_dict, label_widget):
 
 _history_dur_cache = {}
 
+def _history_display_title(h_dict):
+    """Return the history title with a [Clip] suffix so trimmed downloads are distinguishable."""
+    title = h_dict.get('title') or '—'
+    seg = h_dict.get('segment') or ''
+    is_clip = bool(seg) or 'clip' in h_dict.get('mode', '').lower() or '→' in h_dict.get('mode', '')
+    if is_clip and '[clip]' not in title.lower():
+        title = f"{title} [Clip]"
+    return title
+
 def _update_history_specs_label(label_widget, h_dict):
     try:
         if not label_widget.winfo_exists(): return
@@ -2475,7 +2798,7 @@ def refresh_history_tab():
         if s_filter == "Audio" and not ("Audio" in h.get("mode", "")):
             continue
         if s_term:
-            combined = f"{h.get('title','')} {h.get('url','')} {h.get('mode','')} {h.get('quality','')} {h.get('file_type','')} {h.get('size','')}".lower()
+            combined = f"{_history_display_title(h)} {h.get('title','')} {h.get('url','')} {h.get('mode','')} {h.get('quality','')} {h.get('file_type','')} {h.get('size','')}".lower()
             if s_term not in combined:
                 continue
         filtered_items.append((real_idx, h))
@@ -2519,7 +2842,7 @@ def refresh_history_tab():
         # 3. Center (Title & Specs)
         center = ctk.CTkFrame(row, fg_color="transparent")
         center.pack(side="left", fill="x", expand=True, padx=8)
-        title = h.get('title', '—')
+        title = _history_display_title(h)
         if len(title) > 60: title = title[:58] + "..."
         ctk.CTkLabel(center, text=title, font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x")
         

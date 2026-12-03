@@ -1,10 +1,10 @@
 <div align="center">
 
-# 🚀 Hedra Downloader PRO `2.2`
+# 🚀 Hedra Downloader PRO `3.1`
 **The Ultimate, Modern, and High-Performance Media Downloader for Windows**
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/HedraAleshaa/Hedra-Downloader-PRO/releases)
-[![Release](https://img.shields.io/badge/Release-v2.2%20Stable-34D399?style=for-the-badge&logo=github)](https://github.com/HedraAleshaa/Hedra-Downloader-PRO/releases)
+[![Release](https://img.shields.io/badge/Release-v3.1%20Stable-34D399?style=for-the-badge&logo=github)](https://github.com/HedraAleshaa/Hedra-Downloader-PRO/releases)
 [![Engine](https://img.shields.io/badge/Engine-yt--dlp-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://github.com/yt-dlp/yt-dlp)
 [![Processing](https://img.shields.io/badge/Processing-FFmpeg-007808?style=for-the-badge&logo=ffmpeg&logoColor=white)](https://ffmpeg.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38BDF8.svg?style=for-the-badge)](LICENSE)
@@ -13,7 +13,7 @@
   <b>A sleek, zero-setup desktop studio crafted to download, trim, and enhance videos, audio tracks, batches, and playlists in up to 8K quality—with zero technical knowledge required.</b>
 </p>
 
-[📥 Download Hedra Downloader PRO 2.2 (Windows)](https://github.com/HedraAleshaa/Hedra-Downloader-PRO/releases) • [✨ Features](#-why-hedra-downloader-pro) • [✂️ Clip Trimmer](#%EF%B8%8F-interactive-clip-trimmer) • [🍪 Cookie Guide](#-how-and-when-to-use-cookies) • [🌐 Supported Platforms](#-supported-websites-1000-platforms)
+[📥 Download Hedra Downloader PRO 3.1 (Windows)](https://github.com/HedraAleshaa/Hedra-Downloader-PRO/releases) • [✨ Features](#-why-hedra-downloader-pro) • [✂️ Clip Trimmer](#%EF%B8%8F-interactive-clip-trimmer) • [🍪 Cookie Guide](#-how-and-when-to-use-cookies) • [🌐 Supported Platforms](#-supported-websites-1000-platforms)
 
 </div>
 
@@ -24,7 +24,7 @@
 **No coding, Python installation, or terminal setup required.** Everything—including `FFmpeg` and `FFprobe`—is bundled right inside the package.
 
 ### 🪟 Windows Installation:
-1. Go to **[Releases](https://github.com/HedraAleshaa/Hedra-Downloader-PRO/releases)** and download **`Hedra-Downloader-PRO-v2.2-Windows.zip`**.
+1. Go to **[Releases](https://github.com/HedraAleshaa/Hedra-Downloader-PRO/releases)** and download **`Hedra-Downloader-PRO-v3.1-Windows.zip`**.
 2. Right-click the `.zip` file and select **"Extract All…"**.
 3. Open the extracted folder and double-click **`Hedra Downloader PRO.exe`**.
 
@@ -166,10 +166,14 @@ python "Hedra Downloader PRO.pyw"
 ```text
 Hedra-Downloader-PRO/
 ├── Hedra Downloader PRO.pyw    # Main application (UI, Queue Engine, Trimmer & Downloader)
+├── config.py                   # App constants, paths, quality/format presets, theme palettes
+├── storage.py                  # History persistence, settings, Windows shell helpers
+├── engine.py                   # yt-dlp binary manager, CLI builder, JSON runner, URL normalization
 ├── Hedra Downloader PRO.spec   # PyInstaller build configuration (bundles FFmpeg & assets)
 ├── ffmpeg.exe                  # Bundled FFmpeg binary for muxing, trimming & audio DSP
 ├── ffprobe.exe                 # Bundled FFprobe binary for media duration inspection
-├── requirements.txt            # Python dependencies (customtkinter, yt-dlp, pillow, mutagen, etc.)
+├── yt-dlp.exe                  # Bundled yt-dlp binary (extracted to %LOCALAPPDATA% on first run)
+├── requirements.txt            # Python dependencies (customtkinter, pillow, mutagen, etc.)
 ├── README.md                   # Documentation & User guide
 └── LICENSE                     # Open Source MIT License
 ```
